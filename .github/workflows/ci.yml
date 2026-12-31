@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    name: Linux (Mesa Lavapipe Vulkan)
+    runs-on: ubuntu-latest
+    env:
+      OXIDEREEL_FORCE_FALLBACK_ADAPTER: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install FFmpeg and Mesa Vulkan software driver
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg mesa-vulkan-drivers vulkan-tools
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Verify pure-Rust dependency boundary
+        run: |
+          if grep -Eqi '(alang|a-lang|ffmpeg-next|ffmpeg-sys|libav)' Cargo.toml Cargo.lock; then
+            echo "Disallowed external dependency detected in Cargo.toml or Cargo.lock"
+            exit 1
+          fi
+
+      - name: Check build
+        run: cargo check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run tests
+        run: cargo test
+
+  windows:
+    name: Windows (WARP Fallback Adapter)
+    runs-on: windows-latest
+    env:
+      OXIDEREEL_FORCE_FALLBACK_ADAPTER: "1"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Ensure FFmpeg is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Check build
+        run: cargo check
+
+      - name: Run tests
+        run: cargo test

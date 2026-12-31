@@ -1,0 +1,60 @@
+name: Bug report
+description: Report a bug in the OxideReel timeline, GPU compositor, media pipeline, CLI, MCP server, or preview server
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include a minimal `film.json` or command reproduction so we can investigate quickly.
+
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Timeline / Animation / Subtitles / Templates
+        - GPU Engine & WGSL Shaders
+        - Media I/O / Vector / Code Card / 3D glTF
+        - Audio Mixing & BS.1770-4 Loudness
+        - CLI & Sharded Rendering
+        - MCP Server (`oxidereel mcp`)
+        - Live Preview Server (`oxidereel preview`)
+        - Build / Packaging / CI / Docs
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, GPU adapter (or OXIDEREEL_FORCE_FALLBACK_ADAPTER=1), Rust version, FFmpeg version, and OxideReel version
+      placeholder: "e.g. Windows 11, RTX 4070, rustc 1.85.0, ffmpeg 7.1, oxidereel 0.2.0"
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal `film.json` snippet, CLI command, or MCP JSON-RPC request that triggers the bug
+      placeholder: |
+        1. Create film.json ...
+        2. Run `oxidereel frame film.json 0 -o out.png`
+        3. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. actual behavior
+      description: What did you expect OxideReel to render or output, and what happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output / logs
+      description: Paste relevant CLI, FFmpeg, or wgpu diagnostic output (redact any private paths or secrets)
+      render: text

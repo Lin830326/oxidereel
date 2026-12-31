@@ -1,0 +1,980 @@
+//! External image, video, and image-sequence decoding via pure Rust PNG and FFmpeg.
+
+use crate::timeline::FitMode;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+
+/// Straight 8-bit RGBA pixel buffer (`data.len() == width * height * 4`).
+///
+/// Alpha is stored un-premultiplied (straight RGBA) so layers, chroma keys,
+/// and GPU uploads share a consistent representation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RgbaBuffer {
+    pub width: u32,
+    pub height: u32,
+    pub data: Vec<u8>,
+}
+
+impl RgbaBuffer {
+    /// Allocate a transparent black buffer of `width x height`.
+    pub fn new(width: u32, height: u32) -> Self {
+        let len = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        Self {
+            width,
+            height,
+            data: vec![0u8; len],
+        }
+    }
+
+    /// Allocate a solid-color buffer of `width x height`.
+    pub fn filled(width: u32, height: u32, rgba: [u8; 4]) -> Self {
+        let px_count = (width as usize).saturating_mul(height as usize);
+        let mut data = Vec::with_capacity(px_count.saturating_mul(4));
+        for _ in 0..px_count {
+            data.extend_from_slice(&rgba);
+        }
+        Self {
+            width,
+            height,
+            data,
+        }
+    }
+
+    /// Construct from an existing byte buffer, validating exact RGBA byte length.
+    pub fn from_raw(width: u32, height: u32, data: Vec<u8>) -> Result<Self, String> {
+        let expected = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| "Image dimensions overflow byte size".to_string())?;
+        if data.len() != expected {
+            return Err(format!(
+                "Invalid RGBA buffer length: expected {} bytes ({}x{}x4), got {}",
+                expected,
+                width,
+                height,
+                data.len()
+            ));
+        }
+        Ok(Self {
+            width,
+            height,
+            data,
+        })
+    }
+
+    /// Sample normalized coordinates `(u, v)` in `[0.0, 1.0]` using bilinear filtering.
+    pub fn sample_bilinear(&self, u: f32, v: f32) -> [u8; 4] {
+        if self.width == 0 || self.height == 0 || self.data.is_empty() {
+            return [0, 0, 0, 0];
+        }
+        let fx = u.clamp(0.0, 1.0) * (self.width - 1) as f32;
+        let fy = v.clamp(0.0, 1.0) * (self.height - 1) as f32;
+
+        let x0 = fx.floor() as u32;
+        let y0 = fy.floor() as u32;
+        let x1 = (x0 + 1).min(self.width - 1);
+        let y1 = (y0 + 1).min(self.height - 1);
+
+        let tx = fx - x0 as f32;
+        let ty = fy - y0 as f32;
+
+        let p00 = self.pixel(x0, y0);
+        let p10 = self.pixel(x1, y0);
+        let p01 = self.pixel(x0, y1);
+        let p11 = self.pixel(x1, y1);
+
+        let mut out = [0u8; 4];
+        for c in 0..4 {
+            let top = p00[c] as f32 + (p10[c] as f32 - p00[c] as f32) * tx;
+            let bot = p01[c] as f32 + (p11[c] as f32 - p01[c] as f32) * tx;
+            let val = top + (bot - top) * ty;
+            out[c] = val.round().clamp(0.0, 255.0) as u8;
+        }
+        out
+    }
+
+    #[inline]
+    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        [
+            self.data[idx],
+            self.data[idx + 1],
+            self.data[idx + 2],
+            self.data[idx + 3],
+        ]
+    }
+
+    #[inline]
+    pub fn set_pixel(&mut self, x: u32, y: u32, rgba: [u8; 4]) {
+        if x < self.width && y < self.height {
+            let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+            self.data[idx..idx + 4].copy_from_slice(&rgba);
+        }
+    }
+
+    /// Composite a straight RGBA source pixel over `(x, y)` using Porter-Duff `over`.
+    #[inline]
+    pub fn blend_over(&mut self, x: u32, y: u32, src: [u8; 4]) {
+        if x >= self.width || y >= self.height || src[3] == 0 {
+            return;
+        }
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        if src[3] == 255 {
+            self.data[idx..idx + 4].copy_from_slice(&src);
+            return;
+        }
+        let sa = src[3] as f32 / 255.0;
+        let da = self.data[idx + 3] as f32 / 255.0;
+        let out_a = sa + da * (1.0 - sa);
+        if out_a <= 1e-6 {
+            self.data[idx..idx + 4].copy_from_slice(&[0, 0, 0, 0]);
+            return;
+        }
+        for c in 0..3 {
+            let sc = src[c] as f32 / 255.0;
+            let dc = self.data[idx + c] as f32 / 255.0;
+            let out_c = (sc * sa + dc * da * (1.0 - sa)) / out_a;
+            self.data[idx + c] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+        self.data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    }
+
+    /// Approximate memory footprint in bytes.
+    pub fn byte_len(&self) -> usize {
+        self.data.len()
+    }
+}
+
+/// Probed metadata for a video or raster media file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoProbeInfo {
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f32,
+    pub fps: f32,
+}
+
+/// Normalized source UV rectangle and destination placement box for fit/crop/Ken Burns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SourceTransform {
+    /// Normalized source UV bounds `[u0, v0, u1, v1]` inside the source texture.
+    pub src_uv: [f32; 4],
+    /// Normalized destination quad `[x0, y0, x1, y1]` inside the target layer (`0..1`).
+    pub dst_rect: [f32; 4],
+}
+
+/// Compute source UV sub-rectangle and destination placement for `FitMode`,
+/// normalized `crop`, and Ken Burns `zoom`/`pan` at `progress` (`0.0..=1.0`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_source_transform(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    fit: FitMode,
+    crop: Option<[f32; 4]>,
+    zoom_start: f32,
+    zoom_end: f32,
+    pan_start: [f32; 2],
+    pan_end: [f32; 2],
+    progress: f32,
+) -> SourceTransform {
+    let p = progress.clamp(0.0, 1.0);
+
+    // Base crop sub-rectangle in normalized [0, 1] source space.
+    let [cx, cy, cw, ch] = crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let base_u0 = cx.clamp(0.0, 1.0);
+    let base_v0 = cy.clamp(0.0, 1.0);
+    let base_uw = cw.max(1e-4).min(1.0 - base_u0);
+    let base_vh = ch.max(1e-4).min(1.0 - base_v0);
+
+    // Interpolate Ken Burns zoom and pan inside the cropped region.
+    let zoom = (zoom_start + (zoom_end - zoom_start) * p).max(0.05);
+    let pan_x = pan_start[0] + (pan_end[0] - pan_start[0]) * p;
+    let pan_y = pan_start[1] + (pan_end[1] - pan_start[1]) * p;
+
+    let eff_uw = (base_uw / zoom).min(base_uw);
+    let eff_vh = (base_vh / zoom).min(base_vh);
+    let slack_u = (base_uw - eff_uw).max(0.0);
+    let slack_v = (base_vh - eff_vh).max(0.0);
+
+    let mut u0 = base_u0 + slack_u * (0.5 + pan_x.clamp(-0.5, 0.5));
+    let mut v0 = base_v0 + slack_v * (0.5 + pan_y.clamp(-0.5, 0.5));
+    u0 = u0.clamp(base_u0, (base_u0 + base_uw - eff_uw).max(base_u0));
+    v0 = v0.clamp(base_v0, (base_v0 + base_vh - eff_vh).max(base_v0));
+    let mut u1 = (u0 + eff_uw).min(1.0);
+    let mut v1 = (v0 + eff_vh).min(1.0);
+
+    let eff_src_w = (src_w.max(1) as f32) * (u1 - u0).max(1e-4);
+    let eff_src_h = (src_h.max(1) as f32) * (v1 - v0).max(1e-4);
+    let src_aspect = eff_src_w / eff_src_h.max(1e-4);
+    let dst_aspect = (dst_w.max(1) as f32) / (dst_h.max(1) as f32);
+
+    let mut dst_rect = [0.0f32, 0.0, 1.0, 1.0];
+    match fit {
+        FitMode::Stretch => {}
+        FitMode::Contain => {
+            if src_aspect > dst_aspect {
+                let h_ratio = (dst_aspect / src_aspect).clamp(0.0, 1.0);
+                let pad = (1.0 - h_ratio) * 0.5;
+                dst_rect = [0.0, pad, 1.0, 1.0 - pad];
+            } else if src_aspect < dst_aspect {
+                let w_ratio = (src_aspect / dst_aspect).clamp(0.0, 1.0);
+                let pad = (1.0 - w_ratio) * 0.5;
+                dst_rect = [pad, 0.0, 1.0 - pad, 1.0];
+            }
+        }
+        FitMode::Cover => {
+            if src_aspect > dst_aspect {
+                let keep_w = (dst_aspect / src_aspect).clamp(0.0, 1.0);
+                let cur_w = u1 - u0;
+                let new_w = cur_w * keep_w;
+                let center_u = 0.5 * (u0 + u1);
+                u0 = center_u - new_w * 0.5;
+                u1 = center_u + new_w * 0.5;
+            } else if src_aspect < dst_aspect {
+                let keep_h = (src_aspect / dst_aspect).clamp(0.0, 1.0);
+                let cur_h = v1 - v0;
+                let new_h = cur_h * keep_h;
+                let center_v = 0.5 * (v0 + v1);
+                v0 = center_v - new_h * 0.5;
+                v1 = center_v + new_h * 0.5;
+            }
+        }
+    }
+
+    SourceTransform {
+        src_uv: [u0, v0, u1, v1],
+        dst_rect,
+    }
+}
+
+/// Resample `src` into a `dst_w x dst_h` RGBA buffer applying `FitMode`,
+/// `crop`, and Ken Burns `zoom`/`pan` at `progress`.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_transformed(
+    src: &RgbaBuffer,
+    dst_w: u32,
+    dst_h: u32,
+    fit: FitMode,
+    crop: Option<[f32; 4]>,
+    zoom_start: f32,
+    zoom_end: f32,
+    pan_start: [f32; 2],
+    pan_end: [f32; 2],
+    progress: f32,
+) -> RgbaBuffer {
+    if dst_w == 0 || dst_h == 0 {
+        return RgbaBuffer::new(dst_w, dst_h);
+    }
+    let tf = compute_source_transform(
+        src.width,
+        src.height,
+        dst_w,
+        dst_h,
+        fit,
+        crop,
+        zoom_start,
+        zoom_end,
+        pan_start,
+        pan_end,
+        progress,
+    );
+
+    let mut out = RgbaBuffer::new(dst_w, dst_h);
+    let [u0, v0, u1, v1] = tf.src_uv;
+    let [dx0, dy0, dx1, dy1] = tf.dst_rect;
+
+    let x_start = (dx0 * dst_w as f32).floor().max(0.0) as u32;
+    let y_start = (dy0 * dst_h as f32).floor().max(0.0) as u32;
+    let x_end = (dx1 * dst_w as f32).ceil().min(dst_w as f32) as u32;
+    let y_end = (dy1 * dst_h as f32).ceil().min(dst_h as f32) as u32;
+
+    let dw = (dx1 - dx0).max(1e-5);
+    let dh = (dy1 - dy0).max(1e-5);
+
+    for y in y_start..y_end {
+        let ny = ((y as f32 + 0.5) / dst_h as f32 - dy0) / dh;
+        if !(0.0..=1.0).contains(&ny) {
+            continue;
+        }
+        let v = v0 + (v1 - v0) * ny;
+        for x in x_start..x_end {
+            let nx = ((x as f32 + 0.5) / dst_w as f32 - dx0) / dw;
+            if !(0.0..=1.0).contains(&nx) {
+                continue;
+            }
+            let u = u0 + (u1 - u0) * nx;
+            out.set_pixel(x, y, src.sample_bilinear(u, v));
+        }
+    }
+
+    out
+}
+
+/// Decode a static raster image (`.png` via pure-Rust `png`, others via `ffprobe` + `ffmpeg`).
+pub fn decode_static_image(path: &Path) -> Result<RgbaBuffer, String> {
+    if !path.exists() {
+        return Err(format!("Image file not found: {}", path.display()));
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if ext == "png" {
+        decode_png(path)
+    } else {
+        decode_image_via_ffmpeg(path)
+    }
+}
+
+/// Decode a `.png` file into straight 8-bit RGBA using the `png` crate.
+pub fn decode_png(path: &Path) -> Result<RgbaBuffer, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("Failed to open PNG '{}': {}", path.display(), e))?;
+    let mut decoder = png::Decoder::new(BufReader::new(file));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+
+    let mut reader = decoder
+        .read_info()
+        .map_err(|e| format!("Failed to read PNG header '{}': {}", path.display(), e))?;
+    let mut raw = vec![0u8; reader.output_buffer_size()];
+    let info = reader
+        .next_frame(&mut raw)
+        .map_err(|e| format!("Failed to decode PNG '{}': {}", path.display(), e))?;
+
+    let bytes = &raw[..info.buffer_size()];
+    let px_count = (info.width as usize)
+        .checked_mul(info.height as usize)
+        .ok_or_else(|| format!("PNG dimensions overflow in '{}'", path.display()))?;
+
+    let mut rgba = Vec::with_capacity(px_count * 4);
+    match info.color_type {
+        png::ColorType::Rgba => {
+            if bytes.len() == px_count * 8 {
+                for ch in bytes.as_chunks::<2>().0 {
+                    rgba.push(ch[0]);
+                }
+            } else {
+                rgba.extend_from_slice(bytes);
+            }
+        }
+        png::ColorType::Rgb => {
+            let stride = if bytes.len() == px_count * 6 { 6 } else { 3 };
+            for px in bytes.chunks_exact(stride) {
+                if stride == 6 {
+                    rgba.extend_from_slice(&[px[0], px[2], px[4], 255]);
+                } else {
+                    rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let stride = if bytes.len() == px_count * 4 { 4 } else { 2 };
+            for px in bytes.chunks_exact(stride) {
+                if stride == 4 {
+                    rgba.extend_from_slice(&[px[0], px[0], px[0], px[2]]);
+                } else {
+                    rgba.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+            }
+        }
+        png::ColorType::Grayscale => {
+            let stride = if bytes.len() == px_count * 2 { 2 } else { 1 };
+            for px in bytes.chunks_exact(stride) {
+                rgba.extend_from_slice(&[px[0], px[0], px[0], 255]);
+            }
+        }
+        png::ColorType::Indexed => {
+            return Err(format!(
+                "PNG '{}' remained in indexed color mode after expansion",
+                path.display()
+            ));
+        }
+    }
+
+    RgbaBuffer::from_raw(info.width, info.height, rgba)
+}
+
+fn decode_image_via_ffmpeg(path: &Path) -> Result<RgbaBuffer, String> {
+    let probe = probe_video(path)?;
+    let path_str = path.to_string_lossy();
+    let args = [
+        "-v",
+        "error",
+        "-i",
+        path_str.as_ref(),
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-",
+    ];
+    run_ffmpeg_raw_rgba(&args, probe.width, probe.height)
+}
+
+/// Probe media dimensions, duration, and frame rate using `ffprobe`.
+pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
+    if !path.exists() {
+        return Err(format!("Media file not found: {}", path.display()));
+    }
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_format",
+            "-show_streams",
+            "-of",
+            "json",
+        ])
+        .arg(path)
+        .output()
+        .map_err(|e| format!("Failed to spawn ffprobe for '{}': {}", path.display(), e))?;
+
+    if !output.status.success() {
+        let stderr = tail_stderr(&output.stderr);
+        return Err(format!(
+            "ffprobe failed for '{}' (exit {:?}): {}",
+            path.display(),
+            output.status.code(),
+            stderr
+        ));
+    }
+
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .map_err(|e| format!("Invalid ffprobe JSON for '{}': {}", path.display(), e))?;
+
+    let streams = json
+        .get("streams")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("ffprobe returned no streams for '{}'", path.display()))?;
+
+    let video_stream = streams
+        .iter()
+        .find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("video"))
+        .ok_or_else(|| format!("No video stream found in '{}'", path.display()))?;
+
+    let width = video_stream
+        .get("width")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+    let height = video_stream
+        .get("height")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0) as u32;
+
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "ffprobe reported zero dimensions for '{}'",
+            path.display()
+        ));
+    }
+
+    let fps = video_stream
+        .get("avg_frame_rate")
+        .and_then(|v| v.as_str())
+        .and_then(parse_ffprobe_rate)
+        .filter(|&f| f > 0.0)
+        .or_else(|| {
+            video_stream
+                .get("r_frame_rate")
+                .and_then(|v| v.as_str())
+                .and_then(parse_ffprobe_rate)
+        })
+        .filter(|&f| f > 0.0)
+        .unwrap_or(30.0);
+
+    let duration_sec = json
+        .get("format")
+        .and_then(|f| f.get("duration"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<f32>().ok())
+        .or_else(|| {
+            video_stream
+                .get("duration")
+                .and_then(|v| v.as_str())
+                .and_then(|s| s.parse::<f32>().ok())
+        })
+        .filter(|&d| d.is_finite() && d >= 0.0)
+        .unwrap_or(0.0);
+
+    Ok(VideoProbeInfo {
+        width,
+        height,
+        duration_sec,
+        fps,
+    })
+}
+
+fn parse_ffprobe_rate(rate: &str) -> Option<f32> {
+    if let Some((num_s, den_s)) = rate.split_once('/') {
+        let num = num_s.trim().parse::<f64>().ok()?;
+        let den = den_s.trim().parse::<f64>().ok()?;
+        if den > 0.0 {
+            let val = (num / den) as f32;
+            if val.is_finite() && val > 0.0 {
+                return Some(val);
+            }
+        }
+        None
+    } else {
+        let val = rate.trim().parse::<f32>().ok()?;
+        if val.is_finite() && val > 0.0 {
+            Some(val)
+        } else {
+            None
+        }
+    }
+}
+
+/// Compute the effective source timestamp (seconds) for a video layer at `local_t`.
+pub fn compute_video_source_time(
+    local_t: f32,
+    duration_sec: f32,
+    trim_start: f32,
+    trim_end: Option<f32>,
+    playback_rate: f32,
+    loop_video: bool,
+) -> f32 {
+    let start = trim_start.max(0.0);
+    let max_dur = if duration_sec > 0.0 {
+        duration_sec
+    } else {
+        f32::MAX
+    };
+    let end = trim_end
+        .map(|e| e.min(max_dur).max(start))
+        .unwrap_or(max_dur);
+    let rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+        playback_rate
+    } else {
+        1.0
+    };
+    let elapsed = local_t.max(0.0) * rate;
+    let span = (end - start).max(0.0);
+
+    if loop_video && span > 1e-4 && span < 1e9 {
+        start + (elapsed % span)
+    } else {
+        let clamped = (start + elapsed).min(end);
+        if duration_sec > 0.0 && clamped >= duration_sec {
+            (duration_sec - 0.01).max(0.0)
+        } else {
+            clamped
+        }
+    }
+}
+
+/// Decode a single video frame at `source_t` seconds via `ffmpeg`.
+pub fn decode_video_frame(
+    path: &Path,
+    source_t: f32,
+    probe: Option<VideoProbeInfo>,
+) -> Result<RgbaBuffer, String> {
+    let info = match probe {
+        Some(p) => p,
+        None => probe_video(path)?,
+    };
+    let ts = format!("{:.6}", source_t.max(0.0));
+    let path_str = path.to_string_lossy();
+    let args = [
+        "-v",
+        "error",
+        "-ss",
+        ts.as_str(),
+        "-i",
+        path_str.as_ref(),
+        "-frames:v",
+        "1",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgba",
+        "-",
+    ];
+    run_ffmpeg_raw_rgba(&args, info.width, info.height)
+}
+
+fn run_ffmpeg_raw_rgba(args: &[&str], width: u32, height: u32) -> Result<RgbaBuffer, String> {
+    let mut child = Command::new("ffmpeg")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn ffmpeg: {}", e))?;
+
+    let mut stderr = child.stderr.take().ok_or("Missing ffmpeg stderr pipe")?;
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut stdout = child.stdout.take().ok_or("Missing ffmpeg stdout pipe")?;
+    let mut raw = Vec::new();
+    stdout
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("Failed to read ffmpeg rawvideo output: {}", e))?;
+
+    let status = child
+        .wait()
+        .map_err(|e| format!("Failed to wait on ffmpeg: {}", e))?;
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+    if !status.success() {
+        return Err(format!(
+            "ffmpeg failed (exit {:?}): {}",
+            status.code(),
+            tail_stderr(&stderr_bytes)
+        ));
+    }
+
+    RgbaBuffer::from_raw(width, height, raw).map_err(|e| {
+        let tail = tail_stderr(&stderr_bytes);
+        if tail.is_empty() {
+            e
+        } else {
+            format!("{e} (ffmpeg stderr: {tail})")
+        }
+    })
+}
+
+fn tail_stderr(bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(bytes);
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.len().saturating_sub(30);
+    let joined = lines[start..].join("\n");
+    if joined.len() > 4096 {
+        joined[joined.len() - 4096..].to_string()
+    } else {
+        joined
+    }
+}
+
+/// Format an image sequence path pattern supporting Rust-style (`{:04}`, `{}`)
+/// and C-style (`%04d`, `%d`) index placeholders.
+pub fn format_sequence_path(pattern: &str, index: u32) -> String {
+    // Handle `{:0Nd}` / `{:0N}` / `{}` placeholders.
+    if let Some(open) = pattern.find('{') {
+        if let Some(rel_close) = pattern[open + 1..].find('}') {
+            let close = open + 1 + rel_close;
+            let spec = &pattern[open + 1..close];
+            let valid = spec.is_empty()
+                || spec
+                    .strip_prefix(':')
+                    .map(|s| {
+                        let s = s.strip_suffix('d').unwrap_or(s);
+                        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                    })
+                    .unwrap_or(false);
+            if valid {
+                let width = spec
+                    .strip_prefix(':')
+                    .map(|s| s.strip_suffix('d').unwrap_or(s))
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let formatted = if width > 0 {
+                    format!("{:0width$}", index, width = width)
+                } else {
+                    index.to_string()
+                };
+                let mut out = String::with_capacity(pattern.len() + 8);
+                out.push_str(&pattern[..open]);
+                out.push_str(&formatted);
+                out.push_str(&pattern[close + 1..]);
+                return out;
+            }
+        }
+    }
+
+    // Handle C-style `%0Nd` / `%d` placeholders.
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'd' {
+                let width_str = &pattern[i + 1..j];
+                let width = width_str.parse::<usize>().unwrap_or(0);
+                let formatted = if width > 0 {
+                    format!("{:0width$}", index, width = width)
+                } else {
+                    index.to_string()
+                };
+                let mut out = String::with_capacity(pattern.len() + 8);
+                out.push_str(&pattern[..i]);
+                out.push_str(&formatted);
+                out.push_str(&pattern[j + 1..]);
+                return out;
+            }
+        }
+        i += 1;
+    }
+
+    pattern.to_string()
+}
+
+/// Resolve the sequence index for `local_t` across `[start_index, end_index]`.
+pub fn resolve_sequence_index(
+    local_t: f32,
+    sequence_fps: f32,
+    start_index: u32,
+    end_index: Option<u32>,
+    loop_sequence: bool,
+) -> u32 {
+    let fps = if sequence_fps.is_finite() && sequence_fps > 0.0 {
+        sequence_fps
+    } else {
+        30.0
+    };
+    let offset = (local_t.max(0.0) * fps).floor() as u32;
+    let raw = start_index.saturating_add(offset);
+
+    match end_index {
+        Some(end) if end >= start_index => {
+            if loop_sequence {
+                let span = end - start_index + 1;
+                start_index + (offset % span)
+            } else {
+                raw.min(end)
+            }
+        }
+        Some(_) => start_index,
+        None => raw,
+    }
+}
+
+/// Bounded media cache for static images, video probe metadata, and decoded video/sequence frames.
+#[derive(Debug)]
+pub struct MediaCache {
+    static_images: HashMap<PathBuf, RgbaBuffer>,
+    probes: HashMap<PathBuf, VideoProbeInfo>,
+    frames: HashMap<(PathBuf, u64), RgbaBuffer>,
+    frame_order: VecDeque<(PathBuf, u64)>,
+    max_frame_entries: usize,
+    max_frame_bytes: usize,
+    current_frame_bytes: usize,
+}
+
+impl Default for MediaCache {
+    fn default() -> Self {
+        Self::new(64, 256 * 1024 * 1024)
+    }
+}
+
+impl MediaCache {
+    /// Create a bounded `MediaCache` capping cached frame entries and total bytes.
+    pub fn new(max_frame_entries: usize, max_frame_bytes: usize) -> Self {
+        Self {
+            static_images: HashMap::new(),
+            probes: HashMap::new(),
+            frames: HashMap::new(),
+            frame_order: VecDeque::new(),
+            max_frame_entries: max_frame_entries.max(1),
+            max_frame_bytes: max_frame_bytes.max(1024 * 1024),
+            current_frame_bytes: 0,
+        }
+    }
+
+    fn canonical_key(path: &Path) -> PathBuf {
+        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+
+    /// Load or fetch a cached static image decoded to straight RGBA.
+    pub fn load_static_image(&mut self, path: &Path) -> Result<&RgbaBuffer, String> {
+        let key = Self::canonical_key(path);
+        if !self.static_images.contains_key(&key) {
+            let decoded = decode_static_image(path)?;
+            self.static_images.insert(key.clone(), decoded);
+        }
+        Ok(self.static_images.get(&key).expect("inserted"))
+    }
+
+    /// Probe or fetch cached video metadata.
+    pub fn probe_video_cached(&mut self, path: &Path) -> Result<VideoProbeInfo, String> {
+        let key = Self::canonical_key(path);
+        if let Some(&info) = self.probes.get(&key) {
+            return Ok(info);
+        }
+        let info = probe_video(path)?;
+        self.probes.insert(key, info);
+        Ok(info)
+    }
+
+    /// Decode or fetch a cached frame of a video file at `local_t`.
+    pub fn load_video_frame(
+        &mut self,
+        path: &Path,
+        local_t: f32,
+        trim_start: f32,
+        trim_end: Option<f32>,
+        playback_rate: f32,
+        loop_video: bool,
+    ) -> Result<&RgbaBuffer, String> {
+        let key_path = Self::canonical_key(path);
+        let probe = self.probe_video_cached(path)?;
+        let source_t = compute_video_source_time(
+            local_t,
+            probe.duration_sec,
+            trim_start,
+            trim_end,
+            playback_rate,
+            loop_video,
+        );
+        let frame_idx = (source_t * probe.fps.max(1.0)).round().max(0.0) as u64;
+        let cache_key = (key_path.clone(), frame_idx);
+
+        if !self.frames.contains_key(&cache_key) {
+            let decoded = decode_video_frame(path, source_t, Some(probe))?;
+            self.insert_frame(cache_key.clone(), decoded);
+        } else {
+            self.touch_frame(&cache_key);
+        }
+        Ok(self.frames.get(&cache_key).expect("inserted"))
+    }
+
+    /// Decode or fetch a cached frame from an image/Blender PNG sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_sequence_frame(
+        &mut self,
+        pattern: &str,
+        resolve_fn: impl Fn(&str) -> PathBuf,
+        local_t: f32,
+        sequence_fps: f32,
+        start_index: u32,
+        end_index: Option<u32>,
+        loop_sequence: bool,
+    ) -> Result<&RgbaBuffer, String> {
+        let idx = resolve_sequence_index(
+            local_t,
+            sequence_fps,
+            start_index,
+            end_index,
+            loop_sequence,
+        );
+        let formatted = format_sequence_path(pattern, idx);
+        let path = resolve_fn(&formatted);
+        let key_path = Self::canonical_key(&path);
+        let cache_key = (key_path, idx as u64);
+
+        if !self.frames.contains_key(&cache_key) {
+            let decoded = decode_static_image(&path)?;
+            self.insert_frame(cache_key.clone(), decoded);
+        } else {
+            self.touch_frame(&cache_key);
+        }
+        Ok(self.frames.get(&cache_key).expect("inserted"))
+    }
+
+    pub fn cached_frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.static_images.clear();
+        self.probes.clear();
+        self.frames.clear();
+        self.frame_order.clear();
+        self.current_frame_bytes = 0;
+    }
+
+    fn touch_frame(&mut self, key: &(PathBuf, u64)) {
+        if let Some(pos) = self.frame_order.iter().position(|k| k == key) {
+            let item = self.frame_order.remove(pos).expect("valid index");
+            self.frame_order.push_back(item);
+        }
+    }
+
+    fn insert_frame(&mut self, key: (PathBuf, u64), buf: RgbaBuffer) {
+        let bytes = buf.byte_len();
+        while self.frames.len() >= self.max_frame_entries
+            || (self.current_frame_bytes + bytes > self.max_frame_bytes && !self.frames.is_empty())
+        {
+            if let Some(oldest) = self.frame_order.pop_front() {
+                if let Some(removed) = self.frames.remove(&oldest) {
+                    self.current_frame_bytes =
+                        self.current_frame_bytes.saturating_sub(removed.byte_len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.current_frame_bytes += bytes;
+        self.frames.insert(key.clone(), buf);
+        self.frame_order.push_back(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sequence_path_supports_rust_and_c_placeholders() {
+        assert_eq!(
+            format_sequence_path("frames/shot_{:04}.png", 42),
+            "frames/shot_0042.png"
+        );
+        assert_eq!(
+            format_sequence_path("frames/shot_{}.png", 7),
+            "frames/shot_7.png"
+        );
+        assert_eq!(
+            format_sequence_path("frames/shot_%04d.png", 15),
+            "frames/shot_0015.png"
+        );
+        assert_eq!(
+            format_sequence_path("frames/shot_%d.png", 3),
+            "frames/shot_3.png"
+        );
+    }
+
+    #[test]
+    fn sequence_index_clamps_and_loops() {
+        assert_eq!(resolve_sequence_index(0.5, 24.0, 1, Some(10), false), 10);
+        assert_eq!(resolve_sequence_index(0.5, 24.0, 1, Some(10), true), 3);
+    }
+
+    #[test]
+    fn ken_burns_and_contain_transform_work() {
+        let tf = compute_source_transform(
+            1600,
+            900,
+            1000,
+            1000,
+            FitMode::Contain,
+            None,
+            1.0,
+            2.0,
+            [0.0, 0.0],
+            [0.0, 0.0],
+            1.0,
+        );
+        assert!((tf.src_uv[2] - tf.src_uv[0] - 0.5).abs() < 1e-4);
+        assert!((tf.src_uv[3] - tf.src_uv[1] - 0.5).abs() < 1e-4);
+        assert!(tf.dst_rect[1] > 0.2 && tf.dst_rect[3] < 0.8);
+    }
+
+    #[test]
+    fn media_cache_evicts_when_over_capacity() {
+        let mut cache = MediaCache::new(2, 1024 * 1024);
+        cache.insert_frame((PathBuf::from("a.mp4"), 0), RgbaBuffer::new(4, 4));
+        cache.insert_frame((PathBuf::from("a.mp4"), 1), RgbaBuffer::new(4, 4));
+        cache.insert_frame((PathBuf::from("a.mp4"), 2), RgbaBuffer::new(4, 4));
+        assert_eq!(cache.cached_frame_count(), 2);
+        assert!(!cache.frames.contains_key(&(PathBuf::from("a.mp4"), 0)));
+    }
+}

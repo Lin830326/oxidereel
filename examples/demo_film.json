@@ -1,0 +1,56 @@
+{
+  "title": "OxideReel 1080p GPU Demo",
+  "width": 1920,
+  "height": 1080,
+  "fps": 30,
+  "crt_strength": 0.65,
+  "scenes": [
+    {
+      "id": "intro",
+      "duration": 3.0,
+      "shader": "crystal_field",
+      "accent": [0.18, 0.92, 0.88],
+      "overlays": [
+        { "text": "OXIDEREEL", "x": 0.5, "y": 0.48, "size": 110, "color": [242, 252, 255], "start": 0.2, "end": 2.8, "tracking": 16 },
+        { "text": "RUST + WGPU HEADLESS VIDEO ENGINE", "x": 0.5, "y": 0.60, "size": 32, "color": [94, 234, 212], "start": 0.4, "end": 2.8, "tracking": 6 }
+      ]
+    },
+    {
+      "id": "shield",
+      "duration": 3.0,
+      "shader": "shield_block",
+      "accent": [0.14, 0.94, 0.88],
+      "overlays": [
+        { "text": "ZERO CHROMIUM. ZERO PYTHON.", "x": 0.74, "y": 0.46, "size": 38, "color": [242, 252, 255], "start": 0.3, "end": 2.7, "tracking": 4 },
+        { "text": "PURE GPU.", "x": 0.74, "y": 0.54, "size": 68, "color": [94, 234, 212], "start": 0.5, "end": 2.7, "tracking": 8 }
+      ]
+    },
+    {
+      "id": "speed",
+      "duration": 3.0,
+      "shader": "speed_beam",
+      "accent": [0.22, 0.98, 0.94],
+      "overlays": [
+        { "text": "1080P DIRECT TO FFMPEG", "x": 0.5, "y": 0.32, "size": 64, "color": [242, 252, 255], "start": 0.3, "end": 2.7, "tracking": 6 },
+        { "text": "WINDOWS · MACOS · LINUX", "x": 0.5, "y": 0.42, "size": 30, "color": [94, 234, 212], "start": 0.5, "end": 2.7, "tracking": 6 }
+      ]
+    },
+    {
+      "id": "prism",
+      "duration": 2.5,
+      "shader": "prism_split",
+      "accent": [0.22, 0.98, 0.92],
+      "overlays": [
+        { "text": "BUILT FOR AI AGENTS (MCP + CLI)", "x": 0.5, "y": 0.16, "size": 42, "color": [242, 252, 255], "start": 0.2, "end": 2.3, "tracking": 5 }
+      ]
+    },
+    {
+      "id": "poweroff",
+      "duration": 0.8,
+      "shader": "crt_poweroff",
+      "accent": [0.8, 0.99, 1.0],
+      "crt_strength": 0.0,
+      "overlays": []
+    }
+  ]
+}

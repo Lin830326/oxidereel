@@ -1,0 +1,157 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 160" width="640" height="160" role="img" aria-label="OxideReel - Headless Rust and wgpu GPU Video Engine">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1220" />
+      <stop offset="55%" stop-color="#0F172A" />
+      <stop offset="100%" stop-color="#111827" />
+    </linearGradient>
+
+    <radialGradient id="cyanGlow" cx="18%" cy="45%" r="35%">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="amberGlow" cx="84%" cy="62%" r="36%">
+      <stop offset="0%" stop-color="#F59E0B" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="reelRingGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#64748B" />
+      <stop offset="50%" stop-color="#334155" />
+      <stop offset="100%" stop-color="#94A3B8" />
+    </linearGradient>
+
+    <linearGradient id="crystalTopLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+
+    <linearGradient id="crystalTopRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#0369A1" />
+    </linearGradient>
+
+    <linearGradient id="crystalBottomLeft" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#EA580C" />
+    </linearGradient>
+
+    <linearGradient id="crystalBottomRight" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#F59E0B" />
+      <stop offset="100%" stop-color="#9A3412" />
+    </linearGradient>
+
+    <linearGradient id="reelWordGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="55%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+
+    <linearGradient id="accentRule" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="65%" stop-color="#38BDF8" stop-opacity="0.45" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+
+    <clipPath id="cardClip">
+      <rect x="8" y="8" width="624" height="144" rx="22" />
+    </clipPath>
+  </defs>
+
+  <!-- Card Surface -->
+  <g clip-path="url(#cardClip)">
+    <rect x="8" y="8" width="624" height="144" rx="22" fill="url(#bgGrad)" />
+    <rect x="8" y="8" width="624" height="144" rx="22" fill="url(#cyanGlow)" />
+    <rect x="8" y="8" width="624" height="144" rx="22" fill="url(#amberGlow)" />
+
+    <!-- Subtle Film Sprocket Rail Marks Along Top & Bottom Edge -->
+    <g fill="#1E293B" opacity="0.85">
+      <rect x="28" y="16" width="14" height="4" rx="1.5" />
+      <rect x="52" y="16" width="14" height="4" rx="1.5" />
+      <rect x="76" y="16" width="14" height="4" rx="1.5" />
+      <rect x="100" y="16" width="14" height="4" rx="1.5" />
+      <rect x="124" y="16" width="14" height="4" rx="1.5" />
+      <rect x="502" y="16" width="14" height="4" rx="1.5" />
+      <rect x="526" y="16" width="14" height="4" rx="1.5" />
+      <rect x="550" y="16" width="14" height="4" rx="1.5" />
+      <rect x="574" y="16" width="14" height="4" rx="1.5" />
+      <rect x="598" y="16" width="14" height="4" rx="1.5" />
+
+      <rect x="28" y="140" width="14" height="4" rx="1.5" />
+      <rect x="52" y="140" width="14" height="4" rx="1.5" />
+      <rect x="76" y="140" width="14" height="4" rx="1.5" />
+      <rect x="100" y="140" width="14" height="4" rx="1.5" />
+      <rect x="124" y="140" width="14" height="4" rx="1.5" />
+      <rect x="502" y="140" width="14" height="4" rx="1.5" />
+      <rect x="526" y="140" width="14" height="4" rx="1.5" />
+      <rect x="550" y="140" width="14" height="4" rx="1.5" />
+      <rect x="574" y="140" width="14" height="4" rx="1.5" />
+      <rect x="598" y="140" width="14" height="4" rx="1.5" />
+    </g>
+  </g>
+  <rect x="8.75" y="8.75" width="622.5" height="142.5" rx="21.25" fill="none" stroke="#334155" stroke-width="1.5" />
+
+  <!-- Emblem: Film-Reel Sprocket Frame + Faceted GPU Crystal Prism -->
+  <g transform="translate(92, 80)">
+    <!-- Outer Film-Reel Sprocket Ring -->
+    <circle r="48" fill="#090F1C" stroke="url(#reelRingGrad)" stroke-width="3" />
+    <circle r="40" fill="none" stroke="#1E293B" stroke-width="1.5" stroke-dasharray="6 6" />
+
+    <!-- 8 Radial Sprocket Perforations -->
+    <g fill="#0F172A" stroke="#64748B" stroke-width="1.2">
+      <rect x="-4" y="-46.5" width="8" height="5" rx="1.5" />
+      <rect x="-4" y="41.5" width="8" height="5" rx="1.5" />
+      <rect x="-46.5" y="-4" width="5" height="8" rx="1.5" />
+      <rect x="41.5" y="-4" width="5" height="8" rx="1.5" />
+      <rect x="-4" y="-46.5" width="8" height="5" rx="1.5" transform="rotate(45)" />
+      <rect x="-4" y="-46.5" width="8" height="5" rx="1.5" transform="rotate(135)" />
+      <rect x="-4" y="-46.5" width="8" height="5" rx="1.5" transform="rotate(225)" />
+      <rect x="-4" y="-46.5" width="8" height="5" rx="1.5" transform="rotate(315)" />
+    </g>
+
+    <!-- Stylized Faceted GPU Crystal / Prism -->
+    <!-- Top-Left Cyan Facet -->
+    <polygon points="0,-32 -28,-12 0,0" fill="url(#crystalTopLeft)" />
+    <!-- Top-Right Deep Cyan Facet -->
+    <polygon points="0,-32 28,-12 0,0" fill="url(#crystalTopRight)" />
+    <!-- Left Mid-Facet -->
+    <polygon points="-28,-12 -24,14 0,0" fill="#0891B2" />
+    <!-- Right Mid-Facet -->
+    <polygon points="28,-12 24,14 0,0" fill="#0E7490" />
+    <!-- Bottom-Left Oxide-Amber Facet -->
+    <polygon points="-24,14 0,32 0,0" fill="url(#crystalBottomLeft)" />
+    <!-- Bottom-Right Molten-Amber Facet -->
+    <polygon points="24,14 0,32 0,0" fill="url(#crystalBottomRight)" />
+
+    <!-- Crisp Crystal Edge & Facet Ridges -->
+    <polygon points="0,-32 28,-12 24,14 0,32 -24,14 -28,-12" fill="none" stroke="#E0F2FE" stroke-opacity="0.55" stroke-width="1.2" stroke-linejoin="round" />
+    <line x1="0" y1="-32" x2="0" y2="32" stroke="#F8FAFC" stroke-opacity="0.45" stroke-width="1" />
+    <line x1="-28" y1="-12" x2="24" y2="14" stroke="#E0F2FE" stroke-opacity="0.35" stroke-width="0.9" />
+    <line x1="28" y1="-12" x2="-24" y2="14" stroke="#FEF3C7" stroke-opacity="0.35" stroke-width="0.9" />
+
+    <!-- Central Frame-Play Prism Core -->
+    <polygon points="-6,-9 11,0 -6,9" fill="#F8FAFC" fill-opacity="0.94" stroke="#0F172A" stroke-width="1" stroke-linejoin="round" />
+  </g>
+
+  <!-- Wordmark & Tagline -->
+  <g transform="translate(170, 0)">
+    <text x="0" y="86" font-family="ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="52" font-weight="800" letter-spacing="-1.2">
+      <tspan fill="#F8FAFC">Oxide</tspan><tspan fill="url(#reelWordGrad)">Reel</tspan>
+    </text>
+
+    <rect x="2" y="99" width="388" height="2" rx="1" fill="url(#accentRule)" />
+
+    <text x="2" y="121" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', monospace" font-size="13" font-weight="600" letter-spacing="2.4" fill="#94A3B8">
+      HEADLESS RUST + WGPU GPU VIDEO ENGINE
+    </text>
+  </g>
+
+  <!-- Right-Side Shader / Frame Sync Accent Nodes -->
+  <g transform="translate(592, 54)" opacity="0.9">
+    <circle cx="0" cy="0" r="4" fill="#22D3EE" />
+    <circle cx="0" cy="18" r="3" fill="#475569" />
+    <circle cx="0" cy="34" r="3" fill="#475569" />
+    <circle cx="0" cy="52" r="4" fill="#F59E0B" />
+  </g>
+</svg>

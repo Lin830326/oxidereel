@@ -1,0 +1,33 @@
+[package]
+name = "oxidereel"
+version = "0.2.0"
+edition = "2021"
+description = "Code-first headless Rust + wgpu GPU video & motion-graphics engine for AI agents. A 100x faster native alternative to Remotion and MoviePy."
+license = "MIT"
+repository = "https://github.com/Lin830326/oxidereel"
+documentation = "https://docs.rs/oxidereel"
+readme = "README.md"
+keywords = ["video", "wgpu", "motion-graphics", "remotion", "mcp"]
+categories = ["multimedia::video", "rendering", "command-line-utilities"]
+exclude = [
+    "demo_out.mp4",
+    "preview_f45.png",
+    "demo_contact_sheet.png",
+    "target/",
+    "*.mp4",
+    "*.png",
+    "*.wav",
+]
+
+[dependencies]
+wgpu = "24"
+pollster = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+png = "0.17"
+ab_glyph = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

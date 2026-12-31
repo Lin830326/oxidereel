@@ -1,0 +1,25 @@
+name: Feature request
+description: Propose a new timeline feature, shader/compositor capability, CLI command, or MCP tool
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem statement
+      description: What rendering, motion-graphics, audio, or agent-workflow problem are you trying to solve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the `film.json` schema, CLI syntax, MCP tool contract, or shader behavior you envision
+    validations:
+      required: true
+
+  - type: textarea
+    id: constraints
+    attributes:
+      label: Pure-Rust / compatibility notes (optional)
+      description: Any thoughts on keeping the implementation pure Rust (+ external ffmpeg/ffprobe) and backwards-compatible?

@@ -1,0 +1,8 @@
+/target/
+*.mp4
+*.png
+*.wav
+demo_out.mp4
+preview_f45.png
+demo_contact_sheet.png
+!docs/assets/*.svg
