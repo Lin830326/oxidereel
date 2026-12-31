@@ -1,0 +1,505 @@
+{
+  "plates_count": 300,
+  "resolution": "1920x1080",
+  "fps": 30,
+  "duration_sec": 10.0,
+  "engines": {
+    "oxidereel": {
+      "runs": [
+        {
+          "label": "oxidereel_run_1",
+          "command": [
+            "<REPO>\\target\\release\\oxidereel.exe",
+            "render",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_track1_oxidereel.json",
+            "-o",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_oxidereel.mp4"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 11.0573,
+          "peak_ram_mb": 1235.84,
+          "mean_ram_mb": 1013.66,
+          "ram_slope_mb_per_sec": 66.362,
+          "peak_cpu_pct": 350.6,
+          "mean_cpu_pct": 184.3,
+          "baseline_vram_mb": 2760.0,
+          "peak_vram_mb": 2811.0,
+          "delta_vram_mb": 51.0,
+          "peak_gpu_pct": 7.0,
+          "mean_gpu_pct": 5.4,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 35,
+          "output_bytes": 5377384,
+          "output_sha256": "528B657605EB48863D7A749FE5197DEE9C2EBA8B6568B6B611BB7A94D1AB4B14",
+          "stdout_tail": "[OxideReel] GPU: NVIDIA GeForce RTX 3060 Ti (Vulkan) | Rendering 'OxideReel Cyber Racer 6W Exploded-View Flagship' (1920x1080 @ 30fps, 300 frames)...\n[DONE] Streamed 300 frames to C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_oxidereel.mp4 in 9.61s (31.2 fps, zero intermediate PNGs)",
+          "stderr_tail": ""
+        },
+        {
+          "label": "oxidereel_run_2",
+          "command": [
+            "<REPO>\\target\\release\\oxidereel.exe",
+            "render",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_track1_oxidereel.json",
+            "-o",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_oxidereel_run2.mp4"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 10.034,
+          "peak_ram_mb": 1213.75,
+          "mean_ram_mb": 1047.24,
+          "ram_slope_mb_per_sec": 71.372,
+          "peak_cpu_pct": 290.5,
+          "mean_cpu_pct": 186.8,
+          "baseline_vram_mb": 2764.0,
+          "peak_vram_mb": 2817.0,
+          "delta_vram_mb": 53.0,
+          "peak_gpu_pct": 7.0,
+          "mean_gpu_pct": 5.4,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 32,
+          "output_bytes": 5377384,
+          "output_sha256": "528B657605EB48863D7A749FE5197DEE9C2EBA8B6568B6B611BB7A94D1AB4B14",
+          "stdout_tail": "[OxideReel] GPU: NVIDIA GeForce RTX 3060 Ti (Vulkan) | Rendering 'OxideReel Cyber Racer 6W Exploded-View Flagship' (1920x1080 @ 30fps, 300 frames)...\n[DONE] Streamed 300 frames to C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_oxidereel_run2.mp4 in 9.42s (31.9 fps, zero intermediate PNGs)",
+          "stderr_tail": ""
+        },
+        {
+          "label": "oxidereel_run_3",
+          "command": [
+            "<REPO>\\target\\release\\oxidereel.exe",
+            "render",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_track1_oxidereel.json",
+            "-o",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_oxidereel_run3.mp4"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 10.0802,
+          "peak_ram_mb": 1201.68,
+          "mean_ram_mb": 1023.41,
+          "ram_slope_mb_per_sec": 49.489,
+          "peak_cpu_pct": 290.5,
+          "mean_cpu_pct": 187.0,
+          "baseline_vram_mb": 2762.0,
+          "peak_vram_mb": 2815.0,
+          "delta_vram_mb": 53.0,
+          "peak_gpu_pct": 8.0,
+          "mean_gpu_pct": 6.0,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 33,
+          "output_bytes": 5377384,
+          "output_sha256": "528B657605EB48863D7A749FE5197DEE9C2EBA8B6568B6B611BB7A94D1AB4B14",
+          "stdout_tail": "[OxideReel] GPU: NVIDIA GeForce RTX 3060 Ti (Vulkan) | Rendering 'OxideReel Cyber Racer 6W Exploded-View Flagship' (1920x1080 @ 30fps, 300 frames)...\n[DONE] Streamed 300 frames to C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_oxidereel_run3.mp4 in 9.47s (31.7 fps, zero intermediate PNGs)",
+          "stderr_tail": ""
+        }
+      ],
+      "mean_wall_sec": 10.3905,
+      "effective_fps": 28.87,
+      "peak_ram_mb": 1235.84,
+      "single_frame_cold": {
+        "label": "oxidereel_single_frame_cold",
+        "command": [
+          "<REPO>\\target\\release\\oxidereel.exe",
+          "frame",
+          "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_track1_oxidereel.json",
+          "145",
+          "-o",
+          "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\t1_oxide_f145_still.png"
+        ],
+        "exit_code": 0,
+        "wall_clock_sec": 0.5592,
+        "peak_ram_mb": 55.65,
+        "mean_ram_mb": 32.43,
+        "ram_slope_mb_per_sec": 0.0,
+        "peak_cpu_pct": 79.9,
+        "mean_cpu_pct": 40.0,
+        "baseline_vram_mb": 2765.0,
+        "peak_vram_mb": 2811.0,
+        "delta_vram_mb": 46.0,
+        "peak_gpu_pct": 7.0,
+        "mean_gpu_pct": 4.0,
+        "peak_temp_disk_mb": 0.0,
+        "samples_count": 2,
+        "output_bytes": 2359384,
+        "output_sha256": "40C5EA40205697CE417CA8AC8AAE85BF2257BD2A0EECBDBE3A8F20EC670896FE",
+        "stdout_tail": "[OxideReel] GPU: NVIDIA GeForce RTX 3060 Ti (Vulkan) | Frame #145 (1920x1080) rendered in 85.48 ms -> C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\t1_oxide_f145_still.png",
+        "stderr_tail": ""
+      },
+      "mcp_warm_frame": {
+        "cold_first_call_ms": 437.27,
+        "warm_calls_ms": [
+          44.02,
+          44.62,
+          44.62
+        ],
+        "warm_mean_ms": 44.42
+      },
+      "sharded_4x": {
+        "shard_exit_codes": [
+          0,
+          0,
+          0,
+          0
+        ],
+        "total_wall_sec": 5.9116,
+        "effective_fps": 50.75,
+        "merge_sec": 0.1972,
+        "vs_single_quality": {
+          "vmaf": 97.515,
+          "ssim": 0.995278,
+          "psnr_avg": 46.047
+        }
+      },
+      "ffprobe": {
+        "codec": "h264",
+        "profile": "High",
+        "pix_fmt": "yuv420p",
+        "width": 1920,
+        "height": 1080,
+        "fps": "30/1",
+        "nb_frames": 300,
+        "video_duration_sec": 10.0,
+        "audio_codec": "aac",
+        "audio_duration_sec": 10.0,
+        "bit_rate_bps": 4301907,
+        "size_bytes": 5377384
+      },
+      "loudness": {
+        "integrated_lufs": -14.3,
+        "true_peak_dbtp": -1.2
+      },
+      "deterministic_runs_sha256_unique": 1
+    },
+    "pyav_pillow": {
+      "runs": [
+        {
+          "label": "pyav_run_1",
+          "command": [
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\.venv\\Scripts\\python.exe",
+            "<REPO>\\benchmarks\\bench_pyav.py",
+            "--plates-dir",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates",
+            "--audio",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_sfx_10s.wav",
+            "--out",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_pyav.mp4"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 12.6528,
+          "peak_ram_mb": 269.15,
+          "mean_ram_mb": 244.52,
+          "ram_slope_mb_per_sec": 7.371,
+          "peak_cpu_pct": 336.7,
+          "mean_cpu_pct": 179.9,
+          "baseline_vram_mb": 2764.0,
+          "peak_vram_mb": 2764.0,
+          "delta_vram_mb": 0.0,
+          "peak_gpu_pct": 2.0,
+          "mean_gpu_pct": 1.4,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 41,
+          "output_bytes": 5741149,
+          "output_sha256": "A399DE2A4C99D1D46A3E35798D0C181C2BB748A9F7C10662146EEBEF193380F1",
+          "stdout_tail": "",
+          "stderr_tail": "<REPO>\\benchmarks\\bench_pyav.py:42: DeprecationWarning: VideoStream.pix_fmt is deprecated; use VideoStream.cctx.pix_fmt instead\n  vstream.pix_fmt = \"yuv420p\"\n<REPO>\\benchmarks\\bench_pyav.py:43: DeprecationWarning: VideoStream.options is deprecated; use VideoStream.cctx.options instead\n  vstream.options = {\"preset\": \"veryfast\", \"crf\": \"20\"}\n<REPO>\\benchmarks\\bench_pyav.py:47: DeprecationWarning: AudioStream.rate is deprecated; use AudioStream.cctx.rate instead\n  astream = out_container.add_stream(\"aac\", rate=in_astream.rate)\n<REPO>\\benchmarks\\bench_pyav.py:48: DeprecationWarning: AudioStream.bit_rate is deprecated; use AudioStream.cctx.bit_rate instead\n  astream.bit_rate = 192000\n<REPO>\\benchmarks\\bench_pyav.py:65: DeprecationWarning: AudioStream.rate is deprecated; use AudioStream.cctx.rate instead\n  max_audio_pts = int(len(plates) / float(args.fps) * in_astream.rate)"
+        },
+        {
+          "label": "pyav_run_2",
+          "command": [
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\.venv\\Scripts\\python.exe",
+            "<REPO>\\benchmarks\\bench_pyav.py",
+            "--plates-dir",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates",
+            "--audio",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_sfx_10s.wav",
+            "--out",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_pyav_run2.mp4"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 12.6899,
+          "peak_ram_mb": 269.01,
+          "mean_ram_mb": 243.55,
+          "ram_slope_mb_per_sec": 7.341,
+          "peak_cpu_pct": 270.4,
+          "mean_cpu_pct": 166.6,
+          "baseline_vram_mb": 2764.0,
+          "peak_vram_mb": 2764.0,
+          "delta_vram_mb": 0.0,
+          "peak_gpu_pct": 2.0,
+          "mean_gpu_pct": 1.5,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 41,
+          "output_bytes": 5741149,
+          "output_sha256": "A399DE2A4C99D1D46A3E35798D0C181C2BB748A9F7C10662146EEBEF193380F1",
+          "stdout_tail": "",
+          "stderr_tail": "<REPO>\\benchmarks\\bench_pyav.py:42: DeprecationWarning: VideoStream.pix_fmt is deprecated; use VideoStream.cctx.pix_fmt instead\n  vstream.pix_fmt = \"yuv420p\"\n<REPO>\\benchmarks\\bench_pyav.py:43: DeprecationWarning: VideoStream.options is deprecated; use VideoStream.cctx.options instead\n  vstream.options = {\"preset\": \"veryfast\", \"crf\": \"20\"}\n<REPO>\\benchmarks\\bench_pyav.py:47: DeprecationWarning: AudioStream.rate is deprecated; use AudioStream.cctx.rate instead\n  astream = out_container.add_stream(\"aac\", rate=in_astream.rate)\n<REPO>\\benchmarks\\bench_pyav.py:48: DeprecationWarning: AudioStream.bit_rate is deprecated; use AudioStream.cctx.bit_rate instead\n  astream.bit_rate = 192000\n<REPO>\\benchmarks\\bench_pyav.py:65: DeprecationWarning: AudioStream.rate is deprecated; use AudioStream.cctx.rate instead\n  max_audio_pts = int(len(plates) / float(args.fps) * in_astream.rate)"
+        }
+      ],
+      "mean_wall_sec": 12.6714,
+      "effective_fps": 23.68,
+      "peak_ram_mb": 269.15,
+      "ffprobe": {
+        "codec": "h264",
+        "profile": "High",
+        "pix_fmt": "yuv420p",
+        "width": 1920,
+        "height": 1080,
+        "fps": "30/1",
+        "nb_frames": 300,
+        "video_duration_sec": 10.0,
+        "audio_codec": "aac",
+        "audio_duration_sec": 10.021333,
+        "bit_rate_bps": 4583141,
+        "size_bytes": 5741149
+      },
+      "loudness": {
+        "integrated_lufs": -15.6,
+        "true_peak_dbtp": -2.5
+      }
+    },
+    "moviepy_v2": {
+      "runs": [
+        {
+          "label": "moviepy_run_1",
+          "command": [
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\.venv\\Scripts\\python.exe",
+            "<REPO>\\benchmarks\\bench_moviepy.py",
+            "--plates-dir",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates",
+            "--audio",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_sfx_10s.wav",
+            "--out",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_moviepy.mp4",
+            "--threads",
+            "8"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 11.8321,
+          "peak_ram_mb": 423.13,
+          "mean_ram_mb": 353.58,
+          "ram_slope_mb_per_sec": 21.185,
+          "peak_cpu_pct": 229.6,
+          "mean_cpu_pct": 156.0,
+          "baseline_vram_mb": 2764.0,
+          "peak_vram_mb": 2770.0,
+          "delta_vram_mb": 6.0,
+          "peak_gpu_pct": 2.0,
+          "mean_gpu_pct": 1.9,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 38,
+          "output_bytes": 5546487,
+          "output_sha256": "B78252C672950850B571EB2B41B8C1372C9C5EB4276A830196C7F9C05688605D",
+          "stdout_tail": "",
+          "stderr_tail": ""
+        },
+        {
+          "label": "moviepy_run_2",
+          "command": [
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\.venv\\Scripts\\python.exe",
+            "<REPO>\\benchmarks\\bench_moviepy.py",
+            "--plates-dir",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates",
+            "--audio",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_sfx_10s.wav",
+            "--out",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_moviepy_run2.mp4",
+            "--threads",
+            "8"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 11.7805,
+          "peak_ram_mb": 422.77,
+          "mean_ram_mb": 353.33,
+          "ram_slope_mb_per_sec": 21.087,
+          "peak_cpu_pct": 229.6,
+          "mean_cpu_pct": 152.1,
+          "baseline_vram_mb": 2770.0,
+          "peak_vram_mb": 2770.0,
+          "delta_vram_mb": 0.0,
+          "peak_gpu_pct": 2.0,
+          "mean_gpu_pct": 1.6,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 38,
+          "output_bytes": 5546487,
+          "output_sha256": "B78252C672950850B571EB2B41B8C1372C9C5EB4276A830196C7F9C05688605D",
+          "stdout_tail": "",
+          "stderr_tail": ""
+        }
+      ],
+      "mean_wall_sec": 11.8063,
+      "effective_fps": 25.41,
+      "peak_ram_mb": 423.13,
+      "ffprobe": {
+        "codec": "h264",
+        "profile": "High",
+        "pix_fmt": "yuv420p",
+        "width": 1920,
+        "height": 1080,
+        "fps": "30/1",
+        "nb_frames": 300,
+        "video_duration_sec": 10.0,
+        "audio_codec": "aac",
+        "audio_duration_sec": 10.0,
+        "bit_rate_bps": 4437189,
+        "size_bytes": 5546487
+      },
+      "loudness": {
+        "integrated_lufs": -15.7,
+        "true_peak_dbtp": -2.5
+      }
+    },
+    "remotion_v4": {
+      "runs": [
+        {
+          "label": "remotion_run_1",
+          "command": [
+            "npx.cmd",
+            "remotion",
+            "render",
+            "src/index.ts",
+            "CyberRacerBench",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_remotion.mp4",
+            "--codec=h264",
+            "--crf=20",
+            "--pixel-format=yuv420p",
+            "--concurrency=8",
+            "--gl=angle"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 13.6514,
+          "peak_ram_mb": 3300.04,
+          "mean_ram_mb": 2053.45,
+          "ram_slope_mb_per_sec": 183.508,
+          "peak_cpu_pct": 1210.7,
+          "mean_cpu_pct": 591.0,
+          "baseline_vram_mb": 2764.0,
+          "peak_vram_mb": 3320.0,
+          "delta_vram_mb": 556.0,
+          "peak_gpu_pct": 14.0,
+          "mean_gpu_pct": 5.5,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 40,
+          "output_bytes": 8376615,
+          "output_sha256": "50D7711C8A2859A1C7230CE49B1F337FB7EC07C1650D5136CE8D350CA406E92A",
+          "stdout_tail": "Rendered 295/300, time remaining: 0s\nRendered 296/300, time remaining: 0s\nRendered 297/300, time remaining: 0s\nRendered 298/300, time remaining: 0s\nRendered 299/300, time remaining: 0s\nEncoded 174/300\nEncoded 225/300\nEncoded 240/300\nEncoded 300/300\n\u001b[34m\u25cb                    C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_remotion.mp4\u001b[39m \u001b[90m8.4 MB\u001b[39m",
+          "stderr_tail": ""
+        },
+        {
+          "label": "remotion_run_2",
+          "command": [
+            "npx.cmd",
+            "remotion",
+            "render",
+            "src/index.ts",
+            "CyberRacerBench",
+            "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_remotion_run2.mp4",
+            "--codec=h264",
+            "--crf=20",
+            "--pixel-format=yuv420p",
+            "--concurrency=8",
+            "--gl=angle"
+          ],
+          "exit_code": 0,
+          "wall_clock_sec": 13.7134,
+          "peak_ram_mb": 3383.16,
+          "mean_ram_mb": 2082.26,
+          "ram_slope_mb_per_sec": 193.927,
+          "peak_cpu_pct": 1187.5,
+          "mean_cpu_pct": 575.7,
+          "baseline_vram_mb": 2764.0,
+          "peak_vram_mb": 3302.0,
+          "delta_vram_mb": 538.0,
+          "peak_gpu_pct": 10.0,
+          "mean_gpu_pct": 4.3,
+          "peak_temp_disk_mb": 0.0,
+          "samples_count": 41,
+          "output_bytes": 8376615,
+          "output_sha256": "50D7711C8A2859A1C7230CE49B1F337FB7EC07C1650D5136CE8D350CA406E92A",
+          "stdout_tail": "Rendered 295/300, time remaining: 0s\nRendered 296/300, time remaining: 0s\nRendered 297/300, time remaining: 0s\nRendered 298/300, time remaining: 0s\nRendered 299/300, time remaining: 0s\nEncoded 172/300\nEncoded 218/300\nEncoded 240/300\nEncoded 300/300\n\u001b[34m\u25cb                    C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track1_remotion_run2.mp4\u001b[39m \u001b[90m8.4 MB\u001b[39m",
+          "stderr_tail": ""
+        }
+      ],
+      "mean_wall_sec": 13.6824,
+      "effective_fps": 21.93,
+      "peak_ram_mb": 3383.16,
+      "single_frame_cold": {
+        "label": "remotion_single_frame_cold",
+        "command": [
+          "npx.cmd",
+          "remotion",
+          "still",
+          "src/index.ts",
+          "CyberRacerBench",
+          "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\t1_remotion_f145_still.png",
+          "--frame=145",
+          "--gl=angle"
+        ],
+        "exit_code": 0,
+        "wall_clock_sec": 4.4372,
+        "peak_ram_mb": 1279.52,
+        "mean_ram_mb": 664.39,
+        "ram_slope_mb_per_sec": 267.114,
+        "peak_cpu_pct": 195.3,
+        "mean_cpu_pct": 94.3,
+        "baseline_vram_mb": 2768.0,
+        "peak_vram_mb": 2833.0,
+        "delta_vram_mb": 65.0,
+        "peak_gpu_pct": 2.0,
+        "mean_gpu_pct": 1.7,
+        "peak_temp_disk_mb": 0.0,
+        "samples_count": 15,
+        "output_bytes": 2400756,
+        "output_sha256": "E8D94F7CD2586BC5C8CC7AB25C7C10BD0BD5FBE07715E0BC34AEEDE262165982",
+        "stdout_tail": "Bundling 100%\nBundling 100%\nGetting composition\n\u001b[90mComposition          CyberRacerBench\u001b[39m\n\u001b[90mFormat               png\u001b[39m\n\u001b[90mOutput               C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\t1_remotion_f145_still.png\u001b[39m\nRendered 0/1\nRendered 0/1\nRendered 1/1\n\u001b[34m\u25cb                    C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\t1_remotion_f145_still.png\u001b[39m",
+        "stderr_tail": ""
+      },
+      "ffprobe": {
+        "codec": "h264",
+        "profile": "High",
+        "pix_fmt": "yuvj420p",
+        "width": 1920,
+        "height": 1080,
+        "fps": "30/1",
+        "nb_frames": 300,
+        "video_duration_sec": 10.0,
+        "audio_codec": "aac",
+        "audio_duration_sec": 10.005,
+        "bit_rate_bps": 6697943,
+        "size_bytes": 8376615
+      },
+      "loudness": {
+        "integrated_lufs": -15.7,
+        "true_peak_dbtp": -2.5
+      }
+    }
+  },
+  "quality": {
+    "vs_lossless_plate_reference": {
+      "OxideReel v0.2": {
+        "vmaf": 89.023,
+        "ssim": 0.945472,
+        "psnr_avg": 23.22
+      },
+      "PyAV + Pillow": {
+        "vmaf": 91.408,
+        "ssim": 0.946712,
+        "psnr_avg": 24.331
+      },
+      "MoviePy v2": {
+        "vmaf": 91.39,
+        "ssim": 0.946371,
+        "psnr_avg": 24.328
+      },
+      "Remotion v4": {
+        "vmaf": 92.518,
+        "ssim": 0.932664,
+        "psnr_avg": 22.334
+      }
+    },
+    "sharpness_laplacian_variance_hud_crop": {
+      "OxideReel v0.2": 2221.03,
+      "PyAV + Pillow": 4898.53,
+      "MoviePy v2": 4888.62,
+      "Remotion v4": 4654.27
+    },
+    "sharpness_400pct_sheet": "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\sharpness_400pct_4way.png"
+  }
+}

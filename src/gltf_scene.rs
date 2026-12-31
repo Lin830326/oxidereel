@@ -2,8 +2,10 @@
 
 use crate::timeline::{CameraSpec, MeshObjectSpec, PbrMaterialSpec, PrimitiveKind};
 use bytemuck::{Pod, Zeroable};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 /// Column-major 4x4 matrix matching WGSL `mat4x4<f32>`.
 pub type Mat4 = [[f32; 4]; 4];
@@ -621,8 +623,16 @@ pub fn build_scene3d_meshes(
 
         if let Some(ref gltf_rel) = obj.gltf_path {
             let path = resolve_path(gltf_rel);
-            let mut loaded = load_gltf(&path)?;
+            let mut loaded = load_gltf_cached(&path)?;
+            let def_mat = PbrMaterialSpec::default();
+            let has_override = obj.material.base_color != def_mat.base_color
+                || (obj.material.metallic - def_mat.metallic).abs() > 1e-5
+                || (obj.material.roughness - def_mat.roughness).abs() > 1e-5
+                || obj.material.emissive != def_mat.emissive;
             for m in &mut loaded {
+                if has_override {
+                    m.material = obj.material.clone();
+                }
                 apply_transform_to_mesh(m, &obj_mat);
                 out.push(m.clone());
             }
@@ -657,6 +667,39 @@ pub fn apply_transform_to_mesh(mesh: &mut MeshData, mat: &Mat4) {
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const GLB_CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
+
+type GltfCacheKey = (PathBuf, u64, u128);
+
+fn gltf_cache() -> &'static Mutex<HashMap<GltfCacheKey, Vec<MeshData>>> {
+    static CACHE: OnceLock<Mutex<HashMap<GltfCacheKey, Vec<MeshData>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Load a `.glb` or `.gltf` asset with in-memory caching keyed by path, size, and mtime.
+pub fn load_gltf_cached(path: &Path) -> Result<Vec<MeshData>, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Failed to stat glTF asset '{}': {}", path.display(), e))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let key = (path.to_path_buf(), meta.len(), mtime_ns);
+    if let Ok(guard) = gltf_cache().lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+    let parsed = load_gltf(path)?;
+    if let Ok(mut guard) = gltf_cache().lock() {
+        if guard.len() > 64 {
+            guard.clear();
+        }
+        guard.insert(key, parsed.clone());
+    }
+    Ok(parsed)
+}
 
 /// Load a `.glb` or `.gltf` file into transformed `MeshData` primitives.
 pub fn load_gltf(path: &Path) -> Result<Vec<MeshData>, String> {

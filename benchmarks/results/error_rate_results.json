@@ -1,0 +1,145 @@
+{
+  "repeat_stability": {
+    "runs": 5,
+    "failures": 0,
+    "error_rate_pct": 0.0,
+    "unique_sha256_count": 1,
+    "determinism_drift_pct": 0.0,
+    "details": [
+      {
+        "run": 1,
+        "exit_code": 0,
+        "wall_clock_sec": 0.4995,
+        "peak_ram_mb": 55.45,
+        "sha256": "83939C2B6A51F01287EBC628282D8ED0B72687F183083ED6461A405EA9D99CDD"
+      },
+      {
+        "run": 2,
+        "exit_code": 0,
+        "wall_clock_sec": 0.4947,
+        "peak_ram_mb": 69.81,
+        "sha256": "83939C2B6A51F01287EBC628282D8ED0B72687F183083ED6461A405EA9D99CDD"
+      },
+      {
+        "run": 3,
+        "exit_code": 0,
+        "wall_clock_sec": 0.4965,
+        "peak_ram_mb": 79.58,
+        "sha256": "83939C2B6A51F01287EBC628282D8ED0B72687F183083ED6461A405EA9D99CDD"
+      },
+      {
+        "run": 4,
+        "exit_code": 0,
+        "wall_clock_sec": 0.4976,
+        "peak_ram_mb": 79.78,
+        "sha256": "83939C2B6A51F01287EBC628282D8ED0B72687F183083ED6461A405EA9D99CDD"
+      },
+      {
+        "run": 5,
+        "exit_code": 0,
+        "wall_clock_sec": 0.4927,
+        "peak_ram_mb": 97.0,
+        "sha256": "83939C2B6A51F01287EBC628282D8ED0B72687F183083ED6461A405EA9D99CDD"
+      }
+    ]
+  },
+  "fault_injection": {
+    "total_cases": 10,
+    "gracefully_handled": 10,
+    "defense_rate_pct": 100.0,
+    "panic_count": 0,
+    "timeout_count": 0,
+    "cases": [
+      {
+        "case": "cli_missing_film_file",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 73.98,
+        "detail": "[ERROR] Failed to read <TEMP>\\oxidereel_errbench_g35_7zhr\\missing.json: \u7cfb\u7d71\u627e\u4e0d\u5230\u6307\u5b9a\u7684\u6a94\u6848\u3002 (os error 2)"
+      },
+      {
+        "case": "cli_malformed_json",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 78.71,
+        "detail": "[ERROR] Invalid film JSON: key must be a string at line 1 column 2"
+      },
+      {
+        "case": "cli_empty_scenes",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 63.52,
+        "detail": "[ERROR] Film must contain at least one scene"
+      },
+      {
+        "case": "cli_zero_duration",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 78.88,
+        "detail": "[ERROR] Scene 's1' duration must be > 0"
+      },
+      {
+        "case": "cli_non_integer_frame_idx",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 78.96,
+        "detail": "[ERROR] frame_idx must be a non-negative integer, got 'not_a_number'"
+      },
+      {
+        "case": "cli_missing_plate_asset",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 482.04,
+        "detail": "[ERROR] Image file not found: <TEMP>\\oxidereel_errbench_g35_7zhr\\no_such_plate_xyz.png"
+      },
+      {
+        "case": "cli_layer_parent_cycle",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 77.65,
+        "detail": "[ERROR] Cycle detected in parent chain for scene 's1'"
+      },
+      {
+        "case": "cli_oversize_gpu_buffer_preflight",
+        "passed": true,
+        "exit_code": 1,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 368.98,
+        "detail": "[ERROR] Canvas 32768x32768 requires 4294967296 bytes storage binding, exceeding GPU max_storage_buffer_binding_size (2147483647 bytes)"
+      },
+      {
+        "case": "mcp_unknown_method_32601",
+        "passed": true,
+        "exit_code": 0,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 73.96,
+        "detail": "{\"error\": {\"code\": -32601, \"message\": \"Method not found: nonexistent/method\"}, \"id\": 2, \"jsonrpc\": \"2.0\"}"
+      },
+      {
+        "case": "mcp_isError_and_malformed_json_recovery",
+        "passed": true,
+        "exit_code": 0,
+        "panicked": false,
+        "timed_out": false,
+        "elapsed_ms": 73.96,
+        "detail": "r3.isError=True, r99_tools=8"
+      }
+    ]
+  }
+}

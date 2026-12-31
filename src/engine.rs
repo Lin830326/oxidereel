@@ -158,6 +158,7 @@ pub struct GpuEngine {
     code_font_cache: HashMap<Option<PathBuf>, MonospaceFontSet>,
     media_cache: MediaCache,
     subtitle_cache: HashMap<u64, Vec<SubtitleCue>>,
+    layer_raster_cache: HashMap<u64, RgbaBuffer>,
     overlay_cpu: Vec<u8>,
     last_overlay_sig: OverlaySig,
     layer_a_cpu: Vec<u8>,
@@ -459,6 +460,7 @@ impl GpuEngine {
             code_font_cache: HashMap::new(),
             media_cache: MediaCache::default(),
             subtitle_cache: HashMap::new(),
+            layer_raster_cache: HashMap::new(),
             overlay_cpu,
             last_overlay_sig: OverlaySig::Uninitialized,
             layer_a_cpu: Vec::new(),
@@ -970,6 +972,7 @@ impl GpuEngine {
         let mut mask_cache: HashMap<usize, TransformedLayer> = HashMap::new();
         let id_to_idx = build_layer_id_map(scene);
 
+        let mut canvas_empty = true;
         for idx in draw_order {
             let layer = &scene.layers[idx];
             let ev = &evaluated[idx];
@@ -999,7 +1002,18 @@ impl GpuEngine {
                     apply_mask_to_transformed(&mut xformed, mask_buf, layer.mask_mode);
                 }
             }
-            blend_transformed_normal_rgba(&mut out_rgba, self.width, self.height, &xformed);
+            if canvas_empty
+                && xformed.x0 == 0
+                && xformed.y0 == 0
+                && xformed.width == self.width
+                && xformed.height == self.height
+            {
+                out_rgba.copy_from_slice(&xformed.data);
+                canvas_empty = false;
+            } else {
+                blend_transformed_normal_rgba(&mut out_rgba, self.width, self.height, &xformed);
+                canvas_empty = false;
+            }
         }
 
         Ok(out_rgba)
@@ -1244,30 +1258,77 @@ impl GpuEngine {
                     let loaded = MonospaceFontSet::load(resolved_font.as_deref())?;
                     self.code_font_cache.insert(resolved_font.clone(), loaded);
                 }
-                let fonts = self
-                    .code_font_cache
-                    .get(&resolved_font)
-                    .expect("inserted font set");
                 let scroll = scroll_y.evaluate(local_t, beat_pulse);
-                let card_spec = CodeCardSpec {
-                    code: &source_text,
-                    language,
-                    title: title.as_deref(),
-                    theme: theme.as_deref(),
-                    font_path: resolved_font.as_deref(),
-                    font_size: *font_size,
-                    line_numbers: *line_numbers,
-                    start_line: *start_line,
-                    focus_lines,
-                    dim_opacity: *dim_opacity,
-                    badges,
-                    border_radius: *border_radius,
-                    padding: *padding,
-                    scroll_y: scroll,
-                };
-                code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?
+                let mut hasher = DefaultHasher::new();
+                "code_card".hash(&mut hasher);
+                lw.hash(&mut hasher);
+                lh.hash(&mut hasher);
+                source_text.hash(&mut hasher);
+                language.hash(&mut hasher);
+                title.hash(&mut hasher);
+                theme.hash(&mut hasher);
+                resolved_font.hash(&mut hasher);
+                font_size.to_bits().hash(&mut hasher);
+                line_numbers.hash(&mut hasher);
+                start_line.hash(&mut hasher);
+                format!("{focus_lines:?}").hash(&mut hasher);
+                dim_opacity.to_bits().hash(&mut hasher);
+                format!("{badges:?}").hash(&mut hasher);
+                border_radius.to_bits().hash(&mut hasher);
+                padding.to_bits().hash(&mut hasher);
+                ((scroll * 2.0).round() as i32).hash(&mut hasher);
+                let cache_key = hasher.finish();
+                if let Some(hit) = self.layer_raster_cache.get(&cache_key) {
+                    hit.clone()
+                } else {
+                    let fonts = self
+                        .code_font_cache
+                        .get(&resolved_font)
+                        .expect("inserted font set");
+                    let card_spec = CodeCardSpec {
+                        code: &source_text,
+                        language,
+                        title: title.as_deref(),
+                        theme: theme.as_deref(),
+                        font_path: resolved_font.as_deref(),
+                        font_size: *font_size,
+                        line_numbers: *line_numbers,
+                        start_line: *start_line,
+                        focus_lines,
+                        dim_opacity: *dim_opacity,
+                        badges,
+                        border_radius: *border_radius,
+                        padding: *padding,
+                        scroll_y: scroll,
+                    };
+                    let rendered = code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?;
+                    if self.layer_raster_cache.len() >= 32 {
+                        self.layer_raster_cache.clear();
+                    }
+                    self.layer_raster_cache.insert(cache_key, rendered.clone());
+                    rendered
+                }
             }
-            LayerKind::Vector { paths } => vector::render_vector_paths(paths, lw, lh)?,
+            LayerKind::Vector { paths } => {
+                let mut hasher = DefaultHasher::new();
+                "vector".hash(&mut hasher);
+                lw.hash(&mut hasher);
+                lh.hash(&mut hasher);
+                if let Ok(s) = serde_json::to_string(paths) {
+                    s.hash(&mut hasher);
+                }
+                let cache_key = hasher.finish();
+                if let Some(hit) = self.layer_raster_cache.get(&cache_key) {
+                    hit.clone()
+                } else {
+                    let rendered = vector::render_vector_paths(paths, lw, lh)?;
+                    if self.layer_raster_cache.len() >= 32 {
+                        self.layer_raster_cache.clear();
+                    }
+                    self.layer_raster_cache.insert(cache_key, rendered.clone());
+                    rendered
+                }
+            }
             LayerKind::Scene3D {
                 camera,
                 meshes,
@@ -2289,7 +2350,15 @@ fn build_uniforms(
         beat_phase,
         beat_pulse,
         beat_index,
-        _u_pad: 0,
+        _u_pad: {
+            let tm = scene
+                .params
+                .get("tonemap")
+                .or_else(|| spec.params.get("tonemap"))
+                .copied()
+                .unwrap_or(1.0);
+            if tm < 0.5 { 1 } else { 0 }
+        },
         params,
     }
 }
@@ -2447,6 +2516,7 @@ fn is_reserved_param_key(k: &str) -> bool {
             | "hue_shift"
             | "color_shift"
             | "crt_strength"
+            | "tonemap"
     ) {
         return true;
     }
@@ -3433,6 +3503,75 @@ fn warp_layer_affine(
         };
     }
 
+    // Fast path: exact pixel-aligned unscaled translation (zero bilinear blur, crisp 1:1 text/plates!)
+    if (world_mat.a - 1.0).abs() < 1e-4
+        && (world_mat.d - 1.0).abs() < 1e-4
+        && world_mat.b.abs() < 1e-4
+        && world_mat.c.abs() < 1e-4
+        && (world_mat.tx - world_mat.tx.round()).abs() < 0.05
+        && (world_mat.ty - world_mat.ty.round()).abs() < 0.05
+    {
+        let ox = world_mat.tx.round() as i32;
+        let oy = world_mat.ty.round() as i32;
+        let dst_x0 = ox.max(0).min(canvas_w as i32);
+        let dst_y0 = oy.max(0).min(canvas_h as i32);
+        let dst_x1 = (ox + src.width as i32).max(0).min(canvas_w as i32);
+        let dst_y1 = (oy + src.height as i32).max(0).min(canvas_h as i32);
+        if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
+            return TransformedLayer {
+                x0: 0,
+                y0: 0,
+                width: 0,
+                height: 0,
+                data: Vec::new(),
+            };
+        }
+        let roi_w = (dst_x1 - dst_x0) as u32;
+        let roi_h = (dst_y1 - dst_y0) as u32;
+        let src_x0 = (dst_x0 - ox) as usize;
+        let src_y0 = (dst_y0 - oy) as usize;
+        let full_opacity = opacity >= 0.999;
+
+        // Exact full-frame fast copy
+        if full_opacity && src_x0 == 0 && src_y0 == 0 && roi_w == src.width && roi_h == src.height {
+            return TransformedLayer {
+                x0: dst_x0 as u32,
+                y0: dst_y0 as u32,
+                width: roi_w,
+                height: roi_h,
+                data: src.data.clone(),
+            };
+        }
+
+        let mut data = vec![0u8; (roi_w as usize) * (roi_h as usize) * 4];
+        let op_u32 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let src_stride = (src.width as usize) * 4;
+        let dst_stride = (roi_w as usize) * 4;
+        for ry in 0..(roi_h as usize) {
+            let s_row = (src_y0 + ry) * src_stride + src_x0 * 4;
+            let d_row = ry * dst_stride;
+            if full_opacity {
+                data[d_row..d_row + dst_stride].copy_from_slice(&src.data[s_row..s_row + dst_stride]);
+            } else {
+                for rx in 0..(roi_w as usize) {
+                    let si = s_row + rx * 4;
+                    let di = d_row + rx * 4;
+                    data[di] = src.data[si];
+                    data[di + 1] = src.data[si + 1];
+                    data[di + 2] = src.data[si + 2];
+                    data[di + 3] = ((src.data[si + 3] as u32 * op_u32 + 127) / 255) as u8;
+                }
+            }
+        }
+        return TransformedLayer {
+            x0: dst_x0 as u32,
+            y0: dst_y0 as u32,
+            width: roi_w,
+            height: roi_h,
+            data,
+        };
+    }
+
     let sw = src.width as f32;
     let sh = src.height as f32;
     let corners = [
@@ -3618,6 +3757,15 @@ fn blend_transformed_normal_rgba(
             let d_idx = ((cy * canvas_w + cx) * 4) as usize;
             if sa_u8 == 255 {
                 dst[d_idx..d_idx + 4].copy_from_slice(&src.data[s_idx..s_idx + 4]);
+                continue;
+            }
+            let da_u8 = dst[d_idx + 3];
+            if da_u8 == 255 {
+                let sa = sa_u8 as u32;
+                let inv = 255 - sa;
+                dst[d_idx] = ((src.data[s_idx] as u32 * sa + dst[d_idx] as u32 * inv + 127) / 255) as u8;
+                dst[d_idx + 1] = ((src.data[s_idx + 1] as u32 * sa + dst[d_idx + 1] as u32 * inv + 127) / 255) as u8;
+                dst[d_idx + 2] = ((src.data[s_idx + 2] as u32 * sa + dst[d_idx + 2] as u32 * inv + 127) / 255) as u8;
                 continue;
             }
             let sa = sa_u8 as f32 / 255.0;

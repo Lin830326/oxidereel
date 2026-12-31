@@ -14,11 +14,12 @@
 <p align="center">
   <a href="#quickstart"><b>Quickstart</b></a> ·
   <a href="#measured-benchmark">Measured benchmark</a> ·
+  <a href="#deep-head-to-head">4-Way Ecosystem Benchmark</a> ·
   <a href="#why-oxidereel">Why OxideReel</a> ·
   <a href="#v020-capabilities">v0.2.0 Capabilities</a> ·
   <a href="#mcp-tools-reference">MCP Tools (8)</a> ·
-  <a href="docs/ECOSYSTEM_BENCHMARK_REPORT.md">Architecture &amp; Benchmark Report</a> ·
-  <a href="docs/LOCAL_BENCHMARK_RUN.md">Local Benchmark Run</a>
+  <a href="docs/DEEP_BENCHMARK_REPORT.md">Deep Benchmark Report</a> ·
+  <a href="docs/ECOSYSTEM_BENCHMARK_REPORT.md">Architecture Report</a>
 </p>
 
 ---
@@ -65,6 +66,27 @@ Every metric below was measured on `2026-12-31` by running `scripts/run_benchmar
 | **Contact sheet** (`4x2`, 320px thumbs, `demo_film.json`) | **1,006.74 ms** CLI wall-clock | Output PNG `693,836 bytes` |
 | **Sharded render + stream-copy merge** (`2 x 45` 720p shards) | **90 frames** verified (`642,543 bytes`) | `1,014.42 ms` + `1,013.77 ms` shards, `1,015.16 ms` merge (`ffprobe` parity) |
 | **BS.1770-4 loudness meter** (`oxidereel loudness`) | **-33.11 LUFS** / **-33.11 dBTP** | Measured on 2s `1 kHz` tone in `1,016.06 ms` CLI wall-clock |
+
+---
+
+<a id="deep-head-to-head"></a>
+
+## Deep 4-Way Ecosystem Benchmark (Cyber Racer 6W Exploded View)
+
+Apples-to-apples test on the exact same **300-frame (10.0 s) 1080p 30 fps 99-part 3D Exploded-View Cyber Racer** sequence + English engineering HUD + 128 BPM audio (all engines configured with official optimizations; full methodology, VMAF/SSIM/PSNR, 400% sharpness crops, and raw JSON telemetry in [Deep Benchmark Report](docs/DEEP_BENCHMARK_REPORT.md)):
+
+<p align="center"><img src="docs/assets/cyber_racer_contact_sheet.jpg" width="880" alt="OxideReel 99-Part Cyber Racer Exploded-View Contact Sheet"></p>
+
+| Engine | 300f 1080p Wall Time | Effective FPS | AI Single-Frame Loop | Peak RAM | Delta VRAM | Broadcast Loudness | Error / Drift Rate |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **OxideReel v0.2 (4-Shard)** | **5.91 s** | **50.75 fps** | **44.42 ms** (MCP warm) | — | ~53 MiB/shard | **`-14.3 LUFS`** (`-1.2 dBTP`) | **0.0% / 0.0%** |
+| **OxideReel v0.2 (Single)** | **10.39 s** (`31.9 fps` stream) | **28.87 fps** | **44.42 ms** (MCP warm) | 1,235.8 MB (`55.7 MB` still) | 53 MiB | **`-14.3 LUFS`** (`-1.2 dBTP`) | **0.0% / 0.0%** |
+| **MoviePy v2 (`threads=8`)** | 11.81 s | 25.41 fps | N/A | 423.1 MB | 6 MiB | `-15.7 LUFS` (raw) | — |
+| **PyAV + Pillow (C bindings)** | 12.67 s | 23.68 fps | N/A | **269.2 MB** | 0 MiB | `-15.6 LUFS` (raw) | — |
+| **Remotion v4 (`--concurrency=8`)** | 13.68 s | 21.93 fps | `4,437 ms`–`10,451 ms` | 3,383.2 MB | 556 MiB | `-15.7 LUFS` (raw) | — |
+
+- **Native 3D Track (`wgpu` vs. Blender 5.3 OptiX)**: OxideReel renders the 14-assembly `.glb` (63K tris) + Sparse SDF + Rust CodeCard exploded-view animation in **33.60 s (`8.93 fps`, `132 MiB` VRAM, `0 MB` disk temp)** vs. **338.93 s (`0.885 fps`, `1,669 MiB` VRAM, `1.78 GB` disk plates)** in Blender OptiX (**10.1x faster**, **12.6x less VRAM**).
+- **Fault-Injection & Stress Proof**: **10/10 (`100.0%`)** adversarial CLI/MCP fault cases handled with `0` panics and `0` timeouts; 16K (`16384x16384`) frame rendered in `4.01 s`, 32K safely rejected at preflight; **4-shard vs. single parity `VMAF 97.52 / SSIM 0.9953 / PSNR 46.05 dB`**.
 
 ---
 
@@ -168,6 +190,7 @@ Mount `oxidereel mcp` in any stdio MCP client (Claude Code, Cursor, Codex, Antig
 
 ## Documentation & Verification
 
+- [Deep 4-Way Ecosystem Benchmark Report (Time, RAM/VRAM, Error Rate, VMAF & 400% Sharpness)](docs/DEEP_BENCHMARK_REPORT.md)
 - [Ecosystem Benchmark & v0.2.0 Architecture Report](docs/ECOSYSTEM_BENCHMARK_REPORT.md)
 - [Local Benchmark Run & Verified Measurements](docs/LOCAL_BENCHMARK_RUN.md)
 - Run the automated test suite: `cargo test` (and `cargo test -- --test-threads=1`)

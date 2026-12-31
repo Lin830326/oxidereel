@@ -1,0 +1,84 @@
+{
+  "track2a_oxidereel_native3d": {
+    "telemetry": {
+      "label": "oxidereel_native3d_1080p_300f",
+      "command": [
+        "<REPO>\\target\\release\\oxidereel.exe",
+        "render",
+        "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\assets\\cyber_racer_native3d.json",
+        "-o",
+        "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track2a_oxidereel_native3d.mp4"
+      ],
+      "exit_code": 0,
+      "wall_clock_sec": 33.6045,
+      "peak_ram_mb": 1077.78,
+      "mean_ram_mb": 930.51,
+      "ram_slope_mb_per_sec": 10.758,
+      "peak_cpu_pct": 230.3,
+      "mean_cpu_pct": 126.6,
+      "baseline_vram_mb": 2808.0,
+      "peak_vram_mb": 2940.0,
+      "delta_vram_mb": 132.0,
+      "peak_gpu_pct": 7.0,
+      "mean_gpu_pct": 5.6,
+      "peak_temp_disk_mb": 0.0,
+      "samples_count": 108,
+      "output_bytes": 3861574,
+      "output_sha256": "331E75CDF3976171C7489F65A25489433649E06FCA9B9912BC5A08098E37FDC1",
+      "stdout_tail": "[OxideReel] GPU: NVIDIA GeForce RTX 3060 Ti (Vulkan) | Rendering 'OxideReel Native 3D Cyber Racer Exploded View' (1920x1080 @ 30fps, 300 frames)...\n[DONE] Streamed 300 frames to C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\outputs\\track2a_oxidereel_native3d.mp4 in 32.98s (9.1 fps, zero intermediate PNGs)",
+      "stderr_tail": ""
+    },
+    "ffprobe": {
+      "codec": "h264",
+      "profile": "High",
+      "pix_fmt": "yuv420p",
+      "width": 1920,
+      "height": 1080,
+      "fps": "30/1",
+      "nb_frames": 300,
+      "video_duration_sec": 10.0,
+      "audio_codec": "aac",
+      "audio_duration_sec": 10.0,
+      "bit_rate_bps": 3089259,
+      "size_bytes": 3861574
+    },
+    "loudness": {
+      "integrated_lufs": -14.3,
+      "true_peak_dbtp": -1.2
+    }
+  },
+  "track2b_blender_optix": {
+    "telemetry": {
+      "label": "blender_optix_99parts_1080p_300f",
+      "command": [
+        "C:\\Program Files\\Blender Foundation\\Blender 5.3\\blender.exe",
+        "-b",
+        "--python",
+        "C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\build_cyber_racer_assets.py",
+        "--",
+        "render_plates"
+      ],
+      "exit_code": 0,
+      "wall_clock_sec": 338.9292,
+      "peak_ram_mb": 1403.4,
+      "mean_ram_mb": 1232.53,
+      "ram_slope_mb_per_sec": 0.271,
+      "peak_cpu_pct": 485.8,
+      "mean_cpu_pct": 167.5,
+      "baseline_vram_mb": 2788.0,
+      "peak_vram_mb": 4457.0,
+      "delta_vram_mb": 1669.0,
+      "peak_gpu_pct": 98.0,
+      "mean_gpu_pct": 75.2,
+      "peak_temp_disk_mb": 1783.279,
+      "samples_count": 1071,
+      "output_bytes": null,
+      "output_sha256": null,
+      "stdout_tail": "05:36.282  render           | Saved: 'C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates\\frame_0298.png'\n05:37.422  render           | Saved: 'C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates\\frame_0299.png'\n05:38.594  render           | Saved: 'C:\\Users\\USER\\.gemini\\antigravity\\brain\\e78a7fdb-0524-4864-b21f-2bf7b72a68da\\scratch\\cyber-racer-bench\\optix_plates\\frame_0300.png'\nOPTIX_DEVICE: NVIDIA GeForce RTX 3060 Ti CUDA use= False\nOPTIX_DEVICE: 12th Gen Intel Core i5-12600K CPU use= False\nOPTIX_DEVICE: NVIDIA GeForce RTX 3060 Ti OPTIX use= True\nALL_300_PLATES_DONE\nBlender 5.3.0 (hash 02f0899d78e3 built 2026-11-10 01:33:43)\n\nBlender quit",
+      "stderr_tail": ""
+    },
+    "plates_rendered": 300,
+    "plates_disk_mb": 1783.28,
+    "fps": 0.885
+  }
+}

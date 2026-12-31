@@ -583,9 +583,13 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     col += accent_c * bloom;
     col = mix(col, ov.rgb * 1.45, ov.a);
 
-    // Stage D: ACES Filmic Tone Mapping + CRT Scanlines + Vignette + 1/2.2 Gamma + sRGB Film Grain
+    // Stage D: Optional ACES Filmic Tone Mapping + CRT Scanlines + Vignette + 1/2.2 Gamma + sRGB Film Grain
     let exposure = max(u.params[1].x, 0.0);
-    col = aces_tonemap(col * 1.12 * exposure);
+    if ((u._u_pad & 1u) != 0u) {
+        col = col * exposure;
+    } else {
+        col = aces_tonemap(col * 1.12 * exposure);
+    }
 
     let eff_crt = select(u.crt_strength, mix(u.crt_strength, tr.b_crt_strength, tr.progress), tr.is_active != 0u);
     let eff_vignette = max(u.params[1].z, 0.0);

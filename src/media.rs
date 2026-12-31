@@ -291,6 +291,21 @@ pub fn sample_transformed(
     let [u0, v0, u1, v1] = tf.src_uv;
     let [dx0, dy0, dx1, dy1] = tf.dst_rect;
 
+    // Fast path: 1:1 identity copy (zero float resampling overhead on full-frame plates)
+    if src.width == dst_w
+        && src.height == dst_h
+        && u0.abs() < 1e-5
+        && v0.abs() < 1e-5
+        && (u1 - 1.0).abs() < 1e-5
+        && (v1 - 1.0).abs() < 1e-5
+        && dx0.abs() < 1e-5
+        && dy0.abs() < 1e-5
+        && (dx1 - 1.0).abs() < 1e-5
+        && (dy1 - 1.0).abs() < 1e-5
+    {
+        return src.clone();
+    }
+
     let x_start = (dx0 * dst_w as f32).floor().max(0.0) as u32;
     let y_start = (dy0 * dst_h as f32).floor().max(0.0) as u32;
     let x_end = (dx1 * dst_w as f32).ceil().min(dst_w as f32) as u32;
@@ -771,7 +786,7 @@ pub struct MediaCache {
 
 impl Default for MediaCache {
     fn default() -> Self {
-        Self::new(64, 256 * 1024 * 1024)
+        Self::new(16, 128 * 1024 * 1024)
     }
 }
 
