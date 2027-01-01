@@ -92,6 +92,10 @@ Apples-to-apples test on the exact same **300-frame (10.0 s) 1080p 30 fps 99-par
 - **Native 3D Track (`wgpu` vs. Blender 5.3 OptiX)**: OxideReel renders the 14-assembly `.glb` (63K tris) + Sparse SDF + Rust CodeCard exploded-view animation in **33.60 s (`8.93 fps`, `132 MiB` VRAM, `0 MB` disk temp)** vs. **338.93 s (`0.885 fps`, `1,669 MiB` VRAM, `1.78 GB` disk plates)** in Blender OptiX (**10.1x faster**, **12.6x less VRAM**).
 - **Fault-Injection & Stress Proof**: **10/10 (`100.0%`)** adversarial CLI/MCP fault cases handled with `0` panics and `0` timeouts; 16K (`16384x16384`) frame rendered in `4.01 s`, 32K safely rejected at preflight; **4-shard vs. single parity `VMAF 97.52 / SSIM 0.9953 / PSNR 46.05 dB`**.
 
+> **Full disclosure (roasting ourselves before Hacker News does):**
+> 1. **Why is single-process `10.39 s` only ~14% faster than MoviePy's `11.81 s` here?** Because this track feeds **1.78 GB of raw 1080p PNG plates from disk** into the same CPU `libx264` encoder — even Rust can't cheat physics on disk PNG decoding and shared H.264 encoding in a single lane. The real gap blows open once you aren't disk-bound (**`126.8 fps` procedural GPU**), use **4-shard parallel rendering (`5.91 s` / `50.75 fps` — 2.0x faster than MoviePy, 2.3x faster than Remotion)**, or let an AI agent iterate via MCP (**`44.42 ms`** vs. Remotion's **`4.4–10.5 s`** — a 100x–235x speedup).
+> 2. **Why did a Rust engine use `1.24 GB` RAM while Python PyAV sipped `269 MB`?** Fair catch — yes, we're side-eyeing our own memory footprint too. Currently `image_sequence` keeps a 128 MB decoded-frame LRU plus double staging buffers alive during full-timeline streaming (single-frame preview stays lean at **`55.7 MB`**). Next up for `v0.3`: zero-LRU sequential plate streaming (targeting `< 300 MB` RAM), GPU-side `model_matrix` instancing to push Native 3D past `60+ fps`, and optional hardware `h264_nvenc` / `hevc_videotoolbox` encoding.
+
 ---
 
 <a id="quickstart"></a>
