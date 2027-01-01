@@ -524,6 +524,109 @@ fn mcp_01_stdio_full_lifecycle_and_error_resilience() {
 }
 
 #[test]
+fn mcp_creates_missing_output_parents() {
+    let _guard = process_lock();
+    let film = TempFileGuard::new("mcp_nested_film", "json");
+    film.write_str(short_synthetic_film_json());
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let root = std::env::temp_dir().join(format!("oxidereel_nested_{pid}_{seq}"));
+    fs::create_dir(&root).expect("create isolated test directory");
+    let root = TempDirGuard(root);
+    let cases = [
+        (
+            "oxidereel_frame",
+            root.0.join("frame/nested/frame.png"),
+            json!({"frame": 5}),
+        ),
+        (
+            "oxidereel_render",
+            root.0.join("render/nested/render.mp4"),
+            json!({}),
+        ),
+        (
+            "oxidereel_contact_sheet",
+            root.0.join("sheet/nested/sheet.png"),
+            json!({"cols": 1, "rows": 1, "frames": [0], "thumb_width": 64}),
+        ),
+        (
+            "oxidereel_shard",
+            root.0.join("shard/nested/shard.mp4"),
+            json!({"start_frame": 0, "end_frame": 2}),
+        ),
+    ];
+
+    let mut child = Command::new(bin_path())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oxidereel mcp");
+    {
+        let mut stdin = child.stdin.take().expect("take mcp stdin");
+        for (id, (name, path, extra)) in cases.iter().enumerate() {
+            assert!(!path.parent().unwrap().exists());
+            let mut args = extra.clone();
+            args["film_path"] = json!(film.path());
+            args["out_path"] = json!(path);
+            let request = json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+                "name": name, "arguments": args
+            }});
+            writeln!(stdin, "{request}").expect("write tool call");
+        }
+    }
+    let output = child.wait_with_output().expect("wait for mcp");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses: HashMap<usize, Value> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| {
+            let response: Value = serde_json::from_str(line).expect("JSON-RPC response");
+            (response["id"].as_u64().unwrap() as usize, response)
+        })
+        .collect();
+    assert_eq!(responses.len(), cases.len());
+
+    let mut errors = Vec::new();
+    for (id, (name, path, _)) in cases.iter().enumerate() {
+        let response = &responses[&id]["result"];
+        let report: Value = serde_json::from_str(response["content"][0]["text"].as_str().unwrap())
+            .expect("tool result JSON");
+        if report["ok"] != true {
+            if should_skip_no_gpu(&report.to_string()) {
+                eprintln!("[SKIP] MCP {name} skipped: {report}");
+            } else {
+                errors.push(format!("{name}: {report}"));
+            }
+            continue;
+        }
+        assert_eq!(report["out_path"], json!(path));
+        assert!(path.is_file());
+        match *name {
+            "oxidereel_render" => verify_mp4_with_ffprobe(path, 320, 180, "15"),
+            "oxidereel_shard" => verify_mp4_with_ffprobe(path, 320, 180, "2"),
+            _ => assert!(!decode_png_rgba(path).is_empty()),
+        }
+    }
+    assert!(
+        errors.is_empty(),
+        "nested output failures: {}",
+        errors.join("; ")
+    );
+}
+
+#[test]
 fn mcp_02_p0_engine_cache_overrides_32601_and_is_error() {
     let _guard = process_lock();
     let short_film = TempFileGuard::new("mcp_p0_film", "json");
