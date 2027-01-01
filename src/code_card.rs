@@ -848,36 +848,32 @@ fn cjk_fallback_candidates() -> &'static [&'static str] {
     ]
 }
 
-/// Pre-rasterized static code card window + full unclipped code strip for
-/// sub-millisecond scrolling without re-tokenizing or re-rasterizing glyphs per frame.
-pub struct PreRenderedCodeCard {
-    chrome: RgbaBuffer,
-    content_strip: RgbaBuffer,
-    title_bar_y: u32,
-    content_bottom_y: u32,
+/// Shared layout metrics computed once per code card for both direct and pre-rendered paths.
+struct CodeCardLayout {
+    theme: CodeTheme,
+    font_size: f32,
+    scale: PxScale,
+    cell_w: f32,
+    line_h: f32,
+    ascent: f32,
     radius: f32,
+    pad: f32,
+    title_bar_h: f32,
+    digits: usize,
+    code_x0: f32,
+    has_focus: bool,
+    dim_alpha: f32,
 }
 
-impl PreRenderedCodeCard {
-    /// Pre-render the static window chrome and full code strip once for `width x height`.
-    /// Returns `None` if the full code strip would exceed the 16384 px height safety cap.
-    pub fn build(
+impl CodeCardLayout {
+    fn compute(
         spec: &CodeCardSpec<'_>,
         width: u32,
         height: u32,
-        fonts: &MonospaceFontSet,
-    ) -> Result<Option<Self>, String> {
-        if width == 0 || height == 0 {
-            return Ok(None);
-        }
-
+        primary: &FontRef<'_>,
+        total_lines: u32,
+    ) -> Self {
         let theme = CodeTheme::from_name(spec.theme);
-        let primary = fonts.primary();
-        let needs_non_ascii = !spec.code.is_ascii()
-            || spec.title.map(|t| !t.is_ascii()).unwrap_or(false)
-            || spec.badges.iter().any(|b| !b.text.is_ascii());
-        let fallbacks = fonts.fallbacks(needs_non_ascii);
-
         let font_size = spec.font_size.max(8.0);
         let scale = PxScale::from(font_size);
         let scaled_primary = primary.as_scaled(scale);
@@ -898,63 +894,6 @@ impl PreRenderedCodeCard {
             0.0
         };
 
-        let tokenized_lines = tokenize_lines(spec.code, spec.language);
-        let total_lines = tokenized_lines.len() as u32;
-        let strip_h_f = pad + (total_lines as f32) * line_h + pad;
-        let strip_h = strip_h_f.ceil().max(1.0) as u32;
-        if strip_h > 16_384 || (width as u64) * (strip_h as u64) * 4 > 64 * 1024 * 1024 {
-            return Ok(None);
-        }
-
-        // 1. Render static chrome (rounded background + border + title bar + dots + title)
-        let mut chrome = RgbaBuffer::new(width, height);
-        draw_window_chrome(&mut chrome, &theme, radius, title_bar_h);
-        if let Some(title) = spec.title {
-            let cy = title_bar_h * 0.5;
-            let dot_r = (title_bar_h * 0.16).clamp(4.0, 8.0);
-            let dot_x0 = pad.max(18.0) + dot_r;
-            let dot_gap = dot_r * 3.1;
-            draw_aa_circle(&mut chrome, dot_x0, cy, dot_r, [255, 95, 86], radius);
-            draw_aa_circle(&mut chrome, dot_x0 + dot_gap, cy, dot_r, [255, 189, 46], radius);
-            draw_aa_circle(
-                &mut chrome,
-                dot_x0 + dot_gap * 2.0,
-                cy,
-                dot_r,
-                [39, 201, 63],
-                radius,
-            );
-            let title_scale = PxScale::from((font_size * 0.85).max(11.0));
-            let title_w = measure_text_mono(title, &primary, &fallbacks, title_scale, cell_w * 0.85);
-            let title_x = ((width as f32 - title_w) * 0.5).max(dot_x0 + dot_gap * 2.0 + dot_r + 12.0);
-            let title_baseline = cy + primary.as_scaled(title_scale).ascent() * 0.36;
-            draw_text_run(
-                &mut chrome,
-                title,
-                title_x,
-                title_baseline,
-                title_scale,
-                cell_w * 0.85,
-                theme.title_fg,
-                1.0,
-                &primary,
-                &fallbacks,
-                0.0,
-                title_bar_h,
-                width as f32,
-                radius,
-            );
-        }
-
-        // 2. Render full unclipped code strip once on solid theme.bg
-        let mut content_strip = RgbaBuffer::new(width, strip_h);
-        for px in content_strip.data.as_chunks_mut::<4>().0 {
-            px[0] = theme.bg[0];
-            px[1] = theme.bg[1];
-            px[2] = theme.bg[2];
-            px[3] = 255;
-        }
-
         let max_line_num = spec.start_line.saturating_add(total_lines.saturating_sub(1));
         let digits = max_line_num.to_string().len().max(2);
         let gutter_w = if spec.line_numbers {
@@ -966,152 +905,313 @@ impl PreRenderedCodeCard {
         let has_focus = !spec.focus_lines.is_empty();
         let dim_alpha = spec.dim_opacity.clamp(0.0, 1.0);
 
-        for (idx, line_tokens) in tokenized_lines.iter().enumerate() {
-            let line_num = spec.start_line + idx as u32;
-            let row_y = pad + (idx as f32) * line_h;
-            let focused = !has_focus || spec.focus_lines.iter().any(|r| r.contains(line_num));
-            let line_opacity = if focused { 1.0 } else { dim_alpha };
+        Self {
+            theme,
+            font_size,
+            scale,
+            cell_w,
+            line_h,
+            ascent,
+            radius,
+            pad,
+            title_bar_h,
+            digits,
+            code_x0,
+            has_focus,
+            dim_alpha,
+        }
+    }
+}
 
-            if has_focus && focused {
-                draw_clipped_rect(
-                    &mut content_strip,
-                    0.0,
-                    row_y,
-                    width as f32,
-                    row_y + line_h,
-                    theme.focus_bg,
-                    0.0,
-                    strip_h as f32,
-                    0.0,
-                );
-                draw_clipped_rect(
-                    &mut content_strip,
-                    0.0,
-                    row_y,
-                    4.0,
-                    row_y + line_h,
-                    [
-                        theme.focus_accent[0],
-                        theme.focus_accent[1],
-                        theme.focus_accent[2],
-                        255,
-                    ],
-                    0.0,
-                    strip_h as f32,
-                    0.0,
-                );
+fn draw_card_header(
+    canvas: &mut RgbaBuffer,
+    spec: &CodeCardSpec<'_>,
+    layout: &CodeCardLayout,
+    primary: &FontRef<'_>,
+    fallbacks: &[FontRef<'_>],
+) {
+    draw_window_chrome(canvas, &layout.theme, layout.radius, layout.title_bar_h);
+
+    if let Some(title) = spec.title {
+        let cy = layout.title_bar_h * 0.5;
+        let dot_r = (layout.title_bar_h * 0.16).clamp(4.0, 8.0);
+        let dot_x0 = layout.pad.max(18.0) + dot_r;
+        let dot_gap = dot_r * 3.1;
+        draw_aa_circle(canvas, dot_x0, cy, dot_r, [255, 95, 86], layout.radius);
+        draw_aa_circle(
+            canvas,
+            dot_x0 + dot_gap,
+            cy,
+            dot_r,
+            [255, 189, 46],
+            layout.radius,
+        );
+        draw_aa_circle(
+            canvas,
+            dot_x0 + dot_gap * 2.0,
+            cy,
+            dot_r,
+            [39, 201, 63],
+            layout.radius,
+        );
+
+        let title_scale = PxScale::from((layout.font_size * 0.85).max(11.0));
+        let title_w =
+            measure_text_mono(title, primary, fallbacks, title_scale, layout.cell_w * 0.85);
+        let title_x =
+            ((canvas.width as f32 - title_w) * 0.5).max(dot_x0 + dot_gap * 2.0 + dot_r + 12.0);
+        let title_baseline = cy + primary.as_scaled(title_scale).ascent() * 0.36;
+        draw_text_run(
+            canvas,
+            title,
+            title_x,
+            title_baseline,
+            title_scale,
+            layout.cell_w * 0.85,
+            layout.theme.title_fg,
+            1.0,
+            primary,
+            fallbacks,
+            0.0,
+            layout.title_bar_h,
+            canvas.width as f32,
+            layout.radius,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_code_line_row(
+    canvas: &mut RgbaBuffer,
+    spec: &CodeCardSpec<'_>,
+    layout: &CodeCardLayout,
+    line_num: u32,
+    line_tokens: &[Token],
+    row_y: f32,
+    clip_y0: f32,
+    clip_y1: f32,
+    focus_clip_y1: f32,
+    card_radius: f32,
+    primary: &FontRef<'_>,
+    fallbacks: &[FontRef<'_>],
+) {
+    let width = canvas.width as f32;
+    let focused = !layout.has_focus || spec.focus_lines.iter().any(|r| r.contains(line_num));
+    let line_opacity = if focused { 1.0 } else { layout.dim_alpha };
+
+    if layout.has_focus && focused {
+        draw_clipped_rect(
+            canvas,
+            0.0,
+            row_y,
+            width,
+            row_y + layout.line_h,
+            layout.theme.focus_bg,
+            clip_y0,
+            focus_clip_y1,
+            card_radius,
+        );
+        draw_clipped_rect(
+            canvas,
+            0.0,
+            row_y,
+            4.0,
+            row_y + layout.line_h,
+            [
+                layout.theme.focus_accent[0],
+                layout.theme.focus_accent[1],
+                layout.theme.focus_accent[2],
+                255,
+            ],
+            clip_y0,
+            focus_clip_y1,
+            card_radius,
+        );
+    }
+
+    let baseline_y = row_y + (layout.line_h - layout.font_size) * 0.5 + layout.ascent * 0.88;
+
+    if spec.line_numbers {
+        let num_str = format!("{:>width$}", line_num, width = layout.digits);
+        draw_text_run(
+            canvas,
+            &num_str,
+            layout.pad,
+            baseline_y,
+            layout.scale,
+            layout.cell_w,
+            layout.theme.line_num_fg,
+            line_opacity,
+            primary,
+            fallbacks,
+            clip_y0,
+            clip_y1,
+            width,
+            card_radius,
+        );
+    }
+
+    let mut cursor_x = layout.code_x0;
+    for tok in line_tokens {
+        let color = layout.theme.token_color(tok.kind);
+        cursor_x = draw_text_run(
+            canvas,
+            &tok.text,
+            cursor_x,
+            baseline_y,
+            layout.scale,
+            layout.cell_w,
+            color,
+            line_opacity,
+            primary,
+            fallbacks,
+            clip_y0,
+            clip_y1,
+            width - layout.pad,
+            card_radius,
+        );
+    }
+
+    let line_badges: Vec<&CodeBadge> = spec.badges.iter().filter(|b| b.line == line_num).collect();
+    if !line_badges.is_empty() {
+        let badge_scale = PxScale::from((layout.font_size * 0.72).max(10.0));
+        let badge_cell_w = layout.cell_w * 0.72;
+        let pill_h = (layout.line_h * 0.78).max(16.0);
+        let pill_y0 = row_y + (layout.line_h - pill_h) * 0.5;
+        let pill_r = pill_h * 0.5;
+        let pill_pad_x = (layout.font_size * 0.55).max(8.0);
+        let mut next_x = (cursor_x + 18.0).max(layout.code_x0 + 18.0);
+
+        for badge in line_badges {
+            let text_w =
+                measure_text_mono(&badge.text, primary, fallbacks, badge_scale, badge_cell_w);
+            let pill_w = text_w + pill_pad_x * 2.0;
+            if next_x + pill_w > width - layout.pad {
+                next_x = (width - layout.pad - pill_w).max(layout.code_x0);
             }
 
-            let baseline_y = row_y + (line_h - font_size) * 0.5 + ascent * 0.88;
-            if spec.line_numbers {
-                let num_str = format!("{:>width$}", line_num, width = digits);
-                draw_text_run(
-                    &mut content_strip,
-                    &num_str,
-                    pad,
-                    baseline_y,
-                    scale,
-                    cell_w,
-                    theme.line_num_fg,
-                    line_opacity,
-                    &primary,
-                    &fallbacks,
-                    0.0,
-                    strip_h as f32,
-                    width as f32,
-                    0.0,
-                );
-            }
+            let bg_rgb = badge.color.unwrap_or(layout.theme.default_badge_bg);
+            draw_aa_rounded_pill(
+                canvas,
+                next_x,
+                pill_y0,
+                pill_w,
+                pill_h,
+                pill_r,
+                [bg_rgb[0], bg_rgb[1], bg_rgb[2], 240],
+                clip_y0,
+                clip_y1,
+                card_radius,
+            );
 
-            let mut cursor_x = code_x0;
-            for tok in line_tokens {
-                let color = theme.token_color(tok.kind);
-                cursor_x = draw_text_run(
-                    &mut content_strip,
-                    &tok.text,
-                    cursor_x,
-                    baseline_y,
-                    scale,
-                    cell_w,
-                    color,
-                    line_opacity,
-                    &primary,
-                    &fallbacks,
-                    0.0,
-                    strip_h as f32,
-                    width as f32 - pad,
-                    0.0,
-                );
-            }
+            let lum =
+                0.2126 * bg_rgb[0] as f32 + 0.7152 * bg_rgb[1] as f32 + 0.0722 * bg_rgb[2] as f32;
+            let fg_rgb = if lum > 140.0 {
+                [18, 20, 28]
+            } else {
+                [248, 250, 252]
+            };
 
-            let line_badges: Vec<&CodeBadge> =
-                spec.badges.iter().filter(|b| b.line == line_num).collect();
-            if !line_badges.is_empty() {
-                let badge_scale = PxScale::from((font_size * 0.72).max(10.0));
-                let badge_cell_w = cell_w * 0.72;
-                let pill_h = (line_h * 0.78).max(16.0);
-                let pill_y0 = row_y + (line_h - pill_h) * 0.5;
-                let pill_r = pill_h * 0.5;
-                let pill_pad_x = (font_size * 0.55).max(8.0);
-                let mut next_x = (cursor_x + 18.0).max(code_x0 + 18.0);
-                for badge in line_badges {
-                    let text_w = measure_text_mono(
-                        &badge.text,
-                        &primary,
-                        &fallbacks,
-                        badge_scale,
-                        badge_cell_w,
-                    );
-                    let pill_w = text_w + pill_pad_x * 2.0;
-                    if next_x + pill_w > width as f32 - pad {
-                        next_x = (width as f32 - pad - pill_w).max(code_x0);
-                    }
-                    let bg_rgb = badge.color.unwrap_or(theme.default_badge_bg);
-                    draw_aa_rounded_pill(
-                        &mut content_strip,
-                        next_x,
-                        pill_y0,
-                        pill_w,
-                        pill_h,
-                        pill_r,
-                        [bg_rgb[0], bg_rgb[1], bg_rgb[2], 240],
-                        0.0,
-                        strip_h as f32,
-                        0.0,
-                    );
-                    let lum = 0.2126 * bg_rgb[0] as f32
-                        + 0.7152 * bg_rgb[1] as f32
-                        + 0.0722 * bg_rgb[2] as f32;
-                    let fg_rgb = if lum > 140.0 {
-                        [18, 20, 28]
-                    } else {
-                        [248, 250, 252]
-                    };
-                    let badge_ascent = primary.as_scaled(badge_scale).ascent();
-                    let badge_baseline = pill_y0 + pill_h * 0.5 + badge_ascent * 0.36;
-                    draw_text_run(
-                        &mut content_strip,
-                        &badge.text,
-                        next_x + pill_pad_x,
-                        badge_baseline,
-                        badge_scale,
-                        badge_cell_w,
-                        fg_rgb,
-                        1.0,
-                        &primary,
-                        &fallbacks,
-                        0.0,
-                        strip_h as f32,
-                        width as f32 - pad * 0.5,
-                        0.0,
-                    );
-                    next_x += pill_w + 8.0;
-                }
-            }
+            let badge_ascent = primary.as_scaled(badge_scale).ascent();
+            let badge_baseline = pill_y0 + pill_h * 0.5 + badge_ascent * 0.36;
+            draw_text_run(
+                canvas,
+                &badge.text,
+                next_x + pill_pad_x,
+                badge_baseline,
+                badge_scale,
+                badge_cell_w,
+                fg_rgb,
+                1.0,
+                primary,
+                fallbacks,
+                clip_y0,
+                clip_y1,
+                width - layout.pad * 0.5,
+                card_radius,
+            );
+
+            next_x += pill_w + 8.0;
+        }
+    }
+}
+
+/// Pre-rasterized static code card window + full unclipped code strip for
+/// sub-millisecond scrolling without re-tokenizing or re-rasterizing glyphs per frame.
+pub struct PreRenderedCodeCard {
+    chrome: RgbaBuffer,
+    content_strip: RgbaBuffer,
+    title_bar_y: u32,
+    content_bottom_y: u32,
+    radius: f32,
+    border_rgb: [u8; 3],
+}
+
+impl PreRenderedCodeCard {
+    /// Pre-render the static window chrome and full code strip once for `width x height`.
+    /// Returns `None` if the full code strip would exceed the 16384 px height safety cap.
+    pub fn build(
+        spec: &CodeCardSpec<'_>,
+        width: u32,
+        height: u32,
+        fonts: &MonospaceFontSet,
+    ) -> Result<Option<Self>, String> {
+        if width == 0 || height == 0 {
+            return Ok(None);
         }
 
-        let title_bar_y = (title_bar_h.ceil() as u32).min(height);
-        let content_bottom_y = ((height as f32 - pad * 0.5).floor().max(title_bar_y as f32) as u32)
+        let primary = fonts.primary();
+        let needs_non_ascii = !spec.code.is_ascii()
+            || spec.title.map(|t| !t.is_ascii()).unwrap_or(false)
+            || spec.badges.iter().any(|b| !b.text.is_ascii());
+        let fallbacks = fonts.fallbacks(needs_non_ascii);
+
+        let tokenized_lines = tokenize_lines(spec.code, spec.language);
+        let total_lines = tokenized_lines.len() as u32;
+        let layout = CodeCardLayout::compute(spec, width, height, &primary, total_lines);
+
+        let strip_h_f = layout.pad + (total_lines as f32) * layout.line_h + layout.pad;
+        let strip_h = strip_h_f.ceil().max(1.0) as u32;
+        if strip_h > 16_384 || (width as u64) * (strip_h as u64) * 4 > 64 * 1024 * 1024 {
+            return Ok(None);
+        }
+
+        // 1. Render static chrome (rounded background + border + title bar + dots + title)
+        let mut chrome = RgbaBuffer::new(width, height);
+        draw_card_header(&mut chrome, spec, &layout, &primary, &fallbacks);
+
+        // 2. Render full unclipped code strip once on solid theme.bg
+        let mut content_strip = RgbaBuffer::new(width, strip_h);
+        for px in content_strip.data.as_chunks_mut::<4>().0 {
+            px[0] = layout.theme.bg[0];
+            px[1] = layout.theme.bg[1];
+            px[2] = layout.theme.bg[2];
+            px[3] = 255;
+        }
+
+        for (idx, line_tokens) in tokenized_lines.iter().enumerate() {
+            let line_num = spec.start_line + idx as u32;
+            let row_y = layout.pad + (idx as f32) * layout.line_h;
+            draw_code_line_row(
+                &mut content_strip,
+                spec,
+                &layout,
+                line_num,
+                line_tokens,
+                row_y,
+                0.0,
+                strip_h as f32,
+                strip_h as f32,
+                0.0,
+                &primary,
+                &fallbacks,
+            );
+        }
+
+        let title_bar_y = (layout.title_bar_h.ceil() as u32).min(height);
+        let content_bottom_y = ((height as f32 - layout.pad * 0.5)
+            .floor()
+            .max(title_bar_y as f32) as u32)
             .min(height);
 
         Ok(Some(Self {
@@ -1119,11 +1219,13 @@ impl PreRenderedCodeCard {
             content_strip,
             title_bar_y,
             content_bottom_y,
-            radius,
+            radius: layout.radius,
+            border_rgb: layout.theme.border,
         }))
     }
 
-    /// Composite the scrolled viewport into a card buffer via fast row-wise memcpy (~0.15 ms).
+    /// Composite the scrolled viewport into a card buffer via fast row-wise memcpy (~0.15 ms)
+    /// while preserving the 1 px anti-aliased rounded border on corner rows.
     pub fn compose_at_scroll(&self, scroll_y: f32) -> RgbaBuffer {
         let mut out = self.chrome.clone();
         let w = out.width as usize;
@@ -1138,6 +1240,8 @@ impl PreRenderedCodeCard {
         let y_start = (self.title_bar_y as usize).max(1);
         let y_end = (self.content_bottom_y as usize).min(h.saturating_sub(1));
         let row_bytes = w * 4;
+        let wf = w as f32;
+        let hf = h as f32;
 
         for y in y_start..y_end {
             let sy = (y as i32 - self.title_bar_y as i32) + scroll_px;
@@ -1147,11 +1251,12 @@ impl PreRenderedCodeCard {
             let src_row = (sy as usize) * row_bytes;
             let dst_row = y * row_bytes;
             if y < safe_bottom && y >= r_ceil + 2 {
-                // Fast interior row copy preserving 1px left/right border
+                // Fast interior row copy preserving 1 px left/right border
                 out.data[dst_row + 4..dst_row + row_bytes - 4]
                     .copy_from_slice(&self.content_strip.data[src_row + 4..src_row + row_bytes - 4]);
             } else {
-                // Corner row: preserve chrome's precomputed rounded-rect alpha & border
+                // Corner row: preserve chrome's precomputed rounded alpha and blend the 1 px border arc
+                let py = y as f32 + 0.5;
                 for x in 1..(w - 1) {
                     let di = dst_row + x * 4;
                     let ca = out.data[di + 3];
@@ -1159,6 +1264,23 @@ impl PreRenderedCodeCard {
                         continue;
                     }
                     let si = src_row + x * 4;
+                    let sr = self.content_strip.data[si] as f32;
+                    let sg = self.content_strip.data[si + 1] as f32;
+                    let sb = self.content_strip.data[si + 2] as f32;
+                    if self.radius > 0.0 {
+                        let px = x as f32 + 0.5;
+                        let sdf = rounded_rect_sdf(px, py, 0.0, 0.0, wf, hf, self.radius);
+                        if sdf > -1.25 {
+                            let bt = ((sdf + 1.25) / 1.25).clamp(0.0, 0.65);
+                            out.data[di] =
+                                (sr * (1.0 - bt) + self.border_rgb[0] as f32 * bt).round() as u8;
+                            out.data[di + 1] =
+                                (sg * (1.0 - bt) + self.border_rgb[1] as f32 * bt).round() as u8;
+                            out.data[di + 2] =
+                                (sb * (1.0 - bt) + self.border_rgb[2] as f32 * bt).round() as u8;
+                            continue;
+                        }
+                    }
                     out.data[di] = self.content_strip.data[si];
                     out.data[di + 1] = self.content_strip.data[si + 1];
                     out.data[di + 2] = self.content_strip.data[si + 2];
@@ -1195,250 +1317,41 @@ pub fn render_code_card_with_fonts(
         return Ok(canvas);
     }
 
-    let theme = CodeTheme::from_name(spec.theme);
     let primary = fonts.primary();
     let needs_non_ascii = !spec.code.is_ascii()
         || spec.title.map(|t| !t.is_ascii()).unwrap_or(false)
         || spec.badges.iter().any(|b| !b.text.is_ascii());
     let fallbacks = fonts.fallbacks(needs_non_ascii);
 
-    let font_size = spec.font_size.max(8.0);
-    let scale = PxScale::from(font_size);
-    let scaled_primary = primary.as_scaled(scale);
-    let cell_w = scaled_primary
-        .h_advance(primary.glyph_id('M'))
-        .max(font_size * 0.55);
-    let line_h = (font_size * 1.45).round().max(12.0);
-    let ascent = scaled_primary.ascent();
-
-    let radius = spec
-        .border_radius
-        .max(0.0)
-        .min((width.min(height) as f32) * 0.5);
-    let pad = spec.padding.max(8.0);
-    let title_bar_h = if spec.title.is_some() {
-        (font_size * 1.9).round().max(34.0)
-    } else {
-        0.0
-    };
-
-    // 1. Rounded window background + subtle 1px border + optional title chrome
-    draw_window_chrome(&mut canvas, &theme, radius, title_bar_h);
-
-    // 2. Title bar traffic lights and centered title
-    if let Some(title) = spec.title {
-        let cy = title_bar_h * 0.5;
-        let dot_r = (title_bar_h * 0.16).clamp(4.0, 8.0);
-        let dot_x0 = pad.max(18.0) + dot_r;
-        let dot_gap = dot_r * 3.1;
-        draw_aa_circle(&mut canvas, dot_x0, cy, dot_r, [255, 95, 86], radius);
-        draw_aa_circle(
-            &mut canvas,
-            dot_x0 + dot_gap,
-            cy,
-            dot_r,
-            [255, 189, 46],
-            radius,
-        );
-        draw_aa_circle(
-            &mut canvas,
-            dot_x0 + dot_gap * 2.0,
-            cy,
-            dot_r,
-            [39, 201, 63],
-            radius,
-        );
-
-        let title_scale = PxScale::from((font_size * 0.85).max(11.0));
-        let title_w = measure_text_mono(title, &primary, &fallbacks, title_scale, cell_w * 0.85);
-        let title_x = ((width as f32 - title_w) * 0.5).max(dot_x0 + dot_gap * 2.0 + dot_r + 12.0);
-        let title_baseline = cy + primary.as_scaled(title_scale).ascent() * 0.36;
-        draw_text_run(
-            &mut canvas,
-            title,
-            title_x,
-            title_baseline,
-            title_scale,
-            cell_w * 0.85,
-            theme.title_fg,
-            1.0,
-            &primary,
-            &fallbacks,
-            0.0,
-            title_bar_h,
-            width as f32,
-            radius,
-        );
-    }
-
-    // 3. Tokenize lines and compute gutter width
     let tokenized_lines = tokenize_lines(spec.code, spec.language);
     let total_lines = tokenized_lines.len() as u32;
-    let max_line_num = spec.start_line.saturating_add(total_lines.saturating_sub(1));
-    let digits = max_line_num.to_string().len().max(2);
-    let gutter_w = if spec.line_numbers {
-        digits as f32 * cell_w + pad * 0.85
-    } else {
-        0.0
-    };
+    let layout = CodeCardLayout::compute(spec, width, height, &primary, total_lines);
 
-    let content_top = title_bar_h + pad;
-    let content_bottom = (height as f32 - pad * 0.5).max(content_top + 1.0);
-    let code_x0 = pad + gutter_w;
-    let has_focus = !spec.focus_lines.is_empty();
-    let dim_alpha = spec.dim_opacity.clamp(0.0, 1.0);
+    draw_card_header(&mut canvas, spec, &layout, &primary, &fallbacks);
+
+    let content_top = layout.title_bar_h + layout.pad;
+    let content_bottom = (height as f32 - layout.pad * 0.5).max(content_top + 1.0);
 
     for (idx, line_tokens) in tokenized_lines.iter().enumerate() {
         let line_num = spec.start_line + idx as u32;
-        let row_y = content_top + (idx as f32) * line_h - spec.scroll_y;
-        if row_y + line_h < title_bar_h || row_y > height as f32 {
+        let row_y = content_top + (idx as f32) * layout.line_h - spec.scroll_y;
+        if row_y + layout.line_h < layout.title_bar_h || row_y > height as f32 {
             continue;
         }
-
-        let focused = !has_focus || spec.focus_lines.iter().any(|r| r.contains(line_num));
-        let line_opacity = if focused { 1.0 } else { dim_alpha };
-
-        // Focus band + left accent bar
-        if has_focus && focused {
-            draw_clipped_rect(
-                &mut canvas,
-                0.0,
-                row_y,
-                width as f32,
-                row_y + line_h,
-                theme.focus_bg,
-                title_bar_h,
-                height as f32,
-                radius,
-            );
-            draw_clipped_rect(
-                &mut canvas,
-                0.0,
-                row_y,
-                4.0,
-                row_y + line_h,
-                [
-                    theme.focus_accent[0],
-                    theme.focus_accent[1],
-                    theme.focus_accent[2],
-                    255,
-                ],
-                title_bar_h,
-                height as f32,
-                radius,
-            );
-        }
-
-        let baseline_y = row_y + (line_h - font_size) * 0.5 + ascent * 0.88;
-
-        // Line number in gutter
-        if spec.line_numbers {
-            let num_str = format!("{:>width$}", line_num, width = digits);
-            draw_text_run(
-                &mut canvas,
-                &num_str,
-                pad,
-                baseline_y,
-                scale,
-                cell_w,
-                theme.line_num_fg,
-                line_opacity,
-                &primary,
-                &fallbacks,
-                title_bar_h,
-                content_bottom,
-                width as f32,
-                radius,
-            );
-        }
-
-        // Syntax-colored tokens
-        let mut cursor_x = code_x0;
-        for tok in line_tokens {
-            let color = theme.token_color(tok.kind);
-            cursor_x = draw_text_run(
-                &mut canvas,
-                &tok.text,
-                cursor_x,
-                baseline_y,
-                scale,
-                cell_w,
-                color,
-                line_opacity,
-                &primary,
-                &fallbacks,
-                title_bar_h,
-                content_bottom,
-                width as f32 - pad,
-                radius,
-            );
-        }
-
-        // Pill-shaped annotation badges anchored on target lines
-        let line_badges: Vec<&CodeBadge> =
-            spec.badges.iter().filter(|b| b.line == line_num).collect();
-        if !line_badges.is_empty() {
-            let badge_scale = PxScale::from((font_size * 0.72).max(10.0));
-            let badge_cell_w = cell_w * 0.72;
-            let pill_h = (line_h * 0.78).max(16.0);
-            let pill_y0 = row_y + (line_h - pill_h) * 0.5;
-            let pill_r = pill_h * 0.5;
-            let pill_pad_x = (font_size * 0.55).max(8.0);
-            let mut next_x = (cursor_x + 18.0).max(code_x0 + 18.0);
-
-            for badge in line_badges {
-                let text_w =
-                    measure_text_mono(&badge.text, &primary, &fallbacks, badge_scale, badge_cell_w);
-                let pill_w = text_w + pill_pad_x * 2.0;
-                if next_x + pill_w > width as f32 - pad {
-                    next_x = (width as f32 - pad - pill_w).max(code_x0);
-                }
-
-                let bg_rgb = badge.color.unwrap_or(theme.default_badge_bg);
-                draw_aa_rounded_pill(
-                    &mut canvas,
-                    next_x,
-                    pill_y0,
-                    pill_w,
-                    pill_h,
-                    pill_r,
-                    [bg_rgb[0], bg_rgb[1], bg_rgb[2], 240],
-                    title_bar_h,
-                    content_bottom,
-                    radius,
-                );
-
-                let lum = 0.2126 * bg_rgb[0] as f32
-                    + 0.7152 * bg_rgb[1] as f32
-                    + 0.0722 * bg_rgb[2] as f32;
-                let fg_rgb = if lum > 140.0 {
-                    [18, 20, 28]
-                } else {
-                    [248, 250, 252]
-                };
-
-                let badge_ascent = primary.as_scaled(badge_scale).ascent();
-                let badge_baseline = pill_y0 + pill_h * 0.5 + badge_ascent * 0.36;
-                draw_text_run(
-                    &mut canvas,
-                    &badge.text,
-                    next_x + pill_pad_x,
-                    badge_baseline,
-                    badge_scale,
-                    badge_cell_w,
-                    fg_rgb,
-                    1.0,
-                    &primary,
-                    &fallbacks,
-                    title_bar_h,
-                    content_bottom,
-                    width as f32 - pad * 0.5,
-                    radius,
-                );
-
-                next_x += pill_w + 8.0;
-            }
-        }
+        draw_code_line_row(
+            &mut canvas,
+            spec,
+            &layout,
+            line_num,
+            line_tokens,
+            row_y,
+            layout.title_bar_h,
+            content_bottom,
+            height as f32,
+            layout.radius,
+            &primary,
+            &fallbacks,
+        );
     }
 
     Ok(canvas)
@@ -1813,5 +1726,83 @@ mod tests {
                 .iter()
                 .any(|p| p[0] > 200 && p[1] < 130 && p[2] < 140 && p[3] > 200));
         }
+    }
+
+    #[test]
+    fn prerendered_code_card_matches_direct_render_and_preserves_rounded_border() {
+        let Ok(fonts) = MonospaceFontSet::load(None) else {
+            return;
+        };
+        let mut lines = Vec::new();
+        for i in 1..=20 {
+            lines.push(format!("let v_{i}: u32 = {i} * 2; // line {i}"));
+        }
+        let code = lines.join("\n");
+        let focus = [LineRange::Range([4, 6])];
+        let badges = [CodeBadge {
+            line: 5,
+            text: "FAST".to_string(),
+            color: Some([80, 220, 160]),
+        }];
+        let base_spec = CodeCardSpec {
+            code: &code,
+            language: "rust",
+            title: Some("scroll.rs"),
+            theme: Some("tokyo_night"),
+            font_path: None,
+            font_size: 16.0,
+            line_numbers: true,
+            start_line: 1,
+            focus_lines: &focus,
+            dim_opacity: 0.4,
+            badges: &badges,
+            border_radius: 16.0,
+            padding: 16.0,
+            scroll_y: 42.0,
+        };
+
+        let pre = PreRenderedCodeCard::build(&base_spec, 480, 200, &fonts)
+            .expect("build")
+            .expect("fits strip cap");
+        let scrolled = pre.compose_at_scroll(42.0);
+        let direct = render_code_card_with_fonts(&base_spec, 480, 200, &fonts).expect("direct");
+
+        // Interior code region must match direct render closely (exact parity on shared row renderer).
+        let px_at = |buf: &RgbaBuffer, x: u32, y: u32| -> [u8; 4] {
+            let i = ((y * buf.width + x) * 4) as usize;
+            [buf.data[i], buf.data[i + 1], buf.data[i + 2], buf.data[i + 3]]
+        };
+        let mut interior_diff = 0usize;
+        for y in 42..180 {
+            for x in 8..472 {
+                let a = px_at(&scrolled, x, y);
+                let b = px_at(&direct, x, y);
+                if a != b {
+                    interior_diff += 1;
+                }
+            }
+        }
+        assert_eq!(
+            interior_diff, 0,
+            "PreRenderedCodeCard interior pixels must match render_code_card_with_fonts exactly"
+        );
+
+        // Rounded corner border pixels must retain chrome border tint (not flat bg overwrite).
+        let theme = CodeTheme::from_name(Some("tokyo_night"));
+        let mut border_tinted = 0usize;
+        for y in 182..199 {
+            for x in 1..20 {
+                let px = px_at(&scrolled, x, y);
+                if px[3] > 180
+                    && (px[0] > theme.bg[0] + 5 || px[1] > theme.bg[1] + 5 || px[2] > theme.bg[2] + 5)
+                {
+                    border_tinted += 1;
+                }
+            }
+        }
+        assert!(
+            border_tinted > 0,
+            "Rounded bottom-left corner border must remain intact after scrolling"
+        );
     }
 }

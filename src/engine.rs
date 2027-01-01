@@ -383,7 +383,7 @@ struct GpuPrimitiveMesh {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Scene3dAssetKey {
-    Gltf(PathBuf),
+    Gltf(PathBuf, u64, u128),
     Primitive(u8),
 }
 
@@ -432,6 +432,8 @@ struct Scene3dGpuState {
 
 const MAX_RASTER_CACHE_ENTRIES: usize = 32;
 const MAX_RASTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FONT_CACHE_ENTRIES: usize = 16;
+const MAX_SUBTITLE_CACHE_ENTRIES: usize = 32;
 
 struct BoundedRasterCache {
     map: HashMap<u64, RgbaBuffer>,
@@ -511,11 +513,14 @@ pub struct GpuEngine {
     height: u32,
     gpu_name: String,
     default_font_bytes: Vec<u8>,
-    font_cache: HashMap<PathBuf, Vec<u8>>,
+    font_cache: HashMap<PathBuf, ((u64, u128), Vec<u8>)>,
+    font_cache_order: VecDeque<PathBuf>,
     cjk_fallback_fonts: Option<Arc<Vec<Vec<u8>>>>,
-    code_font_cache: HashMap<Option<PathBuf>, MonospaceFontSet>,
+    code_font_cache: HashMap<Option<PathBuf>, ((u64, u128), MonospaceFontSet)>,
+    code_font_order: VecDeque<Option<PathBuf>>,
     media_cache: MediaCache,
     subtitle_cache: HashMap<u64, Vec<SubtitleCue>>,
+    subtitle_cache_order: VecDeque<u64>,
     layer_raster_cache: BoundedRasterCache,
     code_card_strip_cache: HashMap<u64, Option<PreRenderedCodeCard>>,
     overlay_cpu: Vec<u8>,
@@ -815,10 +820,13 @@ impl GpuEngine {
             gpu_name,
             default_font_bytes,
             font_cache: HashMap::new(),
+            font_cache_order: VecDeque::new(),
             cjk_fallback_fonts: None,
             code_font_cache: HashMap::new(),
+            code_font_order: VecDeque::new(),
             media_cache: MediaCache::default(),
             subtitle_cache: HashMap::new(),
+            subtitle_cache_order: VecDeque::new(),
             layer_raster_cache: BoundedRasterCache::new(
                 MAX_RASTER_CACHE_ENTRIES,
                 MAX_RASTER_CACHE_BYTES,
@@ -865,14 +873,70 @@ impl GpuEngine {
     }
 
     fn ensure_font_cached(&mut self, path: &Path) -> Result<(), String> {
-        if self.font_cache.contains_key(path) {
+        let key = path.to_path_buf();
+        let stamp = media::file_stamp(path);
+        let hit = self
+            .font_cache
+            .get(&key)
+            .map(|(s, _)| *s == stamp && stamp != (0, 0))
+            .unwrap_or(false);
+        if hit {
+            if let Some(pos) = self.font_cache_order.iter().position(|k| k == &key) {
+                let item = self.font_cache_order.remove(pos).expect("valid index");
+                self.font_cache_order.push_back(item);
+            }
             return Ok(());
         }
         let bytes = std::fs::read(path)
             .map_err(|e| format!("Failed to read font '{}': {e}", path.display()))?;
         FontRef::try_from_slice_and_index(&bytes, 0)
             .map_err(|e| format!("Invalid font file '{}': {e}", path.display()))?;
-        self.font_cache.insert(path.to_path_buf(), bytes);
+        if self.font_cache.remove(&key).is_some() {
+            self.font_cache_order.retain(|k| k != &key);
+        }
+        while self.font_cache.len() >= MAX_FONT_CACHE_ENTRIES {
+            if let Some(oldest) = self.font_cache_order.pop_front() {
+                self.font_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.font_cache.insert(key.clone(), (stamp, bytes));
+        self.font_cache_order.push_back(key);
+        Ok(())
+    }
+
+    fn ensure_code_font_cached(&mut self, resolved_font: &Option<PathBuf>) -> Result<(), String> {
+        let stamp = resolved_font
+            .as_deref()
+            .map(media::file_stamp)
+            .unwrap_or((1, 1));
+        let hit = self
+            .code_font_cache
+            .get(resolved_font)
+            .map(|(s, _)| *s == stamp && stamp != (0, 0))
+            .unwrap_or(false);
+        if hit {
+            if let Some(pos) = self.code_font_order.iter().position(|k| k == resolved_font) {
+                let item = self.code_font_order.remove(pos).expect("valid index");
+                self.code_font_order.push_back(item);
+            }
+            return Ok(());
+        }
+        let loaded = MonospaceFontSet::load(resolved_font.as_deref())?;
+        if self.code_font_cache.remove(resolved_font).is_some() {
+            self.code_font_order.retain(|k| k != resolved_font);
+        }
+        while self.code_font_cache.len() >= MAX_FONT_CACHE_ENTRIES {
+            if let Some(oldest) = self.code_font_order.pop_front() {
+                self.code_font_cache.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.code_font_cache
+            .insert(resolved_font.clone(), (stamp, loaded));
+        self.code_font_order.push_back(resolved_font.clone());
         Ok(())
     }
 
@@ -897,14 +961,22 @@ impl GpuEngine {
     ) -> Result<Vec<(usize, Vec<SubtitleCue>)>, String> {
         let mut parsed = Vec::with_capacity(tracks.len());
         for (idx, tr) in tracks.iter().enumerate() {
+            let resolved_file = if tr.content.is_none() {
+                tr.path.as_deref().map(|rel| spec.resolve_path(rel))
+            } else {
+                None
+            };
+            let stamp = resolved_file.as_deref().map(media::file_stamp);
+
             let mut h = DefaultHasher::new();
             tr.path.hash(&mut h);
             tr.content.hash(&mut h);
             tr.format.hash(&mut h);
             spec.base_dir.hash(&mut h);
+            stamp.hash(&mut h);
             let key = h.finish();
 
-            if let std::collections::hash_map::Entry::Vacant(e) = self.subtitle_cache.entry(key) {
+            if !self.subtitle_cache.contains_key(&key) {
                 let fmt = tr.format.as_deref().and_then(|s| match s.to_ascii_lowercase().as_str() {
                     "srt" => Some(SubtitleFormat::Srt),
                     "vtt" | "webvtt" => Some(SubtitleFormat::Vtt),
@@ -914,9 +986,8 @@ impl GpuEngine {
 
                 let (content, hint): (String, Option<String>) = if let Some(ref c) = tr.content {
                     (c.clone(), tr.path.clone())
-                } else if let Some(ref rel) = tr.path {
-                    let resolved = spec.resolve_path(rel);
-                    let raw = std::fs::read_to_string(&resolved).map_err(|e| {
+                } else if let Some(ref resolved) = resolved_file {
+                    let raw = std::fs::read_to_string(resolved).map_err(|e| {
                         format!("Failed to read subtitle file '{}': {e}", resolved.display())
                     })?;
                     (raw, Some(resolved.to_string_lossy().into_owned()))
@@ -929,7 +1000,18 @@ impl GpuEngine {
                 } else {
                     subtitle::parse_subtitles(&content, fmt, hint.as_deref())?
                 };
-                e.insert(cues);
+                while self.subtitle_cache.len() >= MAX_SUBTITLE_CACHE_ENTRIES {
+                    if let Some(oldest) = self.subtitle_cache_order.pop_front() {
+                        self.subtitle_cache.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                self.subtitle_cache.insert(key, cues);
+                self.subtitle_cache_order.push_back(key);
+            } else if let Some(pos) = self.subtitle_cache_order.iter().position(|&k| k == key) {
+                let item = self.subtitle_cache_order.remove(pos).expect("valid index");
+                self.subtitle_cache_order.push_back(item);
             }
 
             let cues = self.subtitle_cache.get(&key).cloned().unwrap_or_default();
@@ -961,6 +1043,10 @@ impl GpuEngine {
         let mut h = DefaultHasher::new();
         scene_duration.to_bits().hash(&mut h);
         spec.font_path.hash(&mut h);
+        if let Some(ref fp) = spec.font_path {
+            let p = spec.resolve_path(fp);
+            self.font_cache.get(&p).map(|(s, _)| *s).hash(&mut h);
+        }
 
         let mut active_overlays: Vec<(&TextOverlay, f32)> = Vec::new();
         for ov in overlays {
@@ -981,6 +1067,10 @@ impl GpuEngine {
                     ov.max_width.map(f32::to_bits).hash(&mut h);
                     ov.line_height.map(f32::to_bits).hash(&mut h);
                     ov.font_path.hash(&mut h);
+                    if let Some(ref fp) = ov.font_path {
+                        let p = spec.resolve_path(fp);
+                        self.font_cache.get(&p).map(|(s, _)| *s).hash(&mut h);
+                    }
                     ov.start.to_bits().hash(&mut h);
                     ov.end.map(f32::to_bits).hash(&mut h);
                     ov.fade.to_bits().hash(&mut h);
@@ -1064,9 +1154,11 @@ impl GpuEngine {
         let film_font_ref: Option<FontRef<'_>> = match spec.font_path {
             Some(ref fp) => {
                 let p = spec.resolve_path(fp);
-                let bytes = self.font_cache.get(&p).ok_or_else(|| {
-                    format!("Font '{}' missing from font cache", p.display())
-                })?;
+                let bytes = &self
+                    .font_cache
+                    .get(&p)
+                    .ok_or_else(|| format!("Font '{}' missing from font cache", p.display()))?
+                    .1;
                 Some(FontRef::try_from_slice_and_index(bytes, 0).map_err(|e| {
                     format!("Invalid cached font '{}': {e}", p.display())
                 })?)
@@ -1078,9 +1170,11 @@ impl GpuEngine {
             let ov_font_ref: Option<FontRef<'_>> = match ov.font_path {
                 Some(ref fp) => {
                     let p = spec.resolve_path(fp);
-                    let bytes = self.font_cache.get(&p).ok_or_else(|| {
-                        format!("Font '{}' missing from font cache", p.display())
-                    })?;
+                    let bytes = &self
+                        .font_cache
+                        .get(&p)
+                        .ok_or_else(|| format!("Font '{}' missing from font cache", p.display()))?
+                        .1;
                     Some(FontRef::try_from_slice_and_index(bytes, 0).map_err(|e| {
                         format!("Invalid cached font '{}': {e}", p.display())
                     })?)
@@ -1741,6 +1835,7 @@ impl GpuEngine {
                 pan_end,
             } => {
                 let path = spec.resolve_path(source);
+                let img_stamp = media::file_stamp(&path);
                 let src = self.media_cache.load_static_image(&path)?;
                 if src.width == 0 || src.height == 0 {
                     return Ok(());
@@ -1762,6 +1857,7 @@ impl GpuEngine {
                     let mut bh = DefaultHasher::new();
                     "stage_b_img_blur".hash(&mut bh);
                     path.hash(&mut bh);
+                    img_stamp.hash(&mut bh);
                     lw.hash(&mut bh);
                     lh.hash(&mut bh);
                     for v in tf.src_uv {
@@ -1826,6 +1922,7 @@ impl GpuEngine {
                     let mut h = DefaultHasher::new();
                     "stage_b_img".hash(&mut h);
                     path.hash(&mut h);
+                    img_stamp.hash(&mut h);
                     src.width.hash(&mut h);
                     src.height.hash(&mut h);
                     let key = h.finish();
@@ -2011,10 +2108,12 @@ impl GpuEngine {
                     String::new()
                 };
                 let resolved_font = font_path.as_deref().map(|fp| spec.resolve_path(fp));
-                if !self.code_font_cache.contains_key(&resolved_font) {
-                    let loaded = MonospaceFontSet::load(resolved_font.as_deref())?;
-                    self.code_font_cache.insert(resolved_font.clone(), loaded);
-                }
+                self.ensure_code_font_cached(&resolved_font)?;
+                let code_font_stamp = self
+                    .code_font_cache
+                    .get(&resolved_font)
+                    .map(|(s, _)| *s)
+                    .unwrap_or((0, 0));
                 let scroll = scroll_y.evaluate(local_t, beat_pulse);
                 let mut base_hasher = DefaultHasher::new();
                 "code_card_base".hash(&mut base_hasher);
@@ -2025,6 +2124,7 @@ impl GpuEngine {
                 title.hash(&mut base_hasher);
                 theme.hash(&mut base_hasher);
                 resolved_font.hash(&mut base_hasher);
+                code_font_stamp.hash(&mut base_hasher);
                 font_size.to_bits().hash(&mut base_hasher);
                 line_numbers.hash(&mut base_hasher);
                 start_line.hash(&mut base_hasher);
@@ -2041,10 +2141,11 @@ impl GpuEngine {
                         if self.code_card_strip_cache.len() >= 8 {
                             self.code_card_strip_cache.clear();
                         }
-                        let fonts = self
+                        let fonts = &self
                             .code_font_cache
                             .get(&resolved_font)
-                            .expect("inserted font set");
+                            .expect("inserted font set")
+                            .1;
                         let card_spec = CodeCardSpec {
                             code: &source_text,
                             language,
@@ -2067,10 +2168,11 @@ impl GpuEngine {
                     let mut buf = if let Some(Some(strip)) = self.code_card_strip_cache.get(&base_key) {
                         strip.compose_at_scroll(scroll)
                     } else {
-                        let fonts = self
+                        let fonts = &self
                             .code_font_cache
                             .get(&resolved_font)
-                            .expect("inserted font set");
+                            .expect("inserted font set")
+                            .1;
                         let card_spec = CodeCardSpec {
                             code: &source_text,
                             language,
@@ -2120,10 +2222,11 @@ impl GpuEngine {
                         )
                     } else {
                         if self.layer_raster_cache.get(cache_key).is_none() {
-                            let fonts = self
+                            let fonts = &self
                                 .code_font_cache
                                 .get(&resolved_font)
-                                .expect("inserted font set");
+                                .expect("inserted font set")
+                                .1;
                             let card_spec = CodeCardSpec {
                                 code: &source_text,
                                 language,
@@ -2567,7 +2670,7 @@ impl GpuEngine {
             self.scene3d_gpu.mesh_cache.clear();
         }
         let meshes = match key {
-            Scene3dAssetKey::Gltf(path) => gltf_scene::load_gltf_cached(path)?,
+            Scene3dAssetKey::Gltf(path, _, _) => gltf_scene::load_gltf_cached(path)?,
             Scene3dAssetKey::Primitive(_) => {
                 let kind = prim_kind.unwrap_or(PrimitiveKind::Box);
                 vec![gltf_scene::generate_primitive(
@@ -2891,7 +2994,9 @@ impl GpuEngine {
             ];
 
             let (key, prim_kind, is_gltf) = if let Some(ref gltf_rel) = obj.gltf_path {
-                (Scene3dAssetKey::Gltf(spec.resolve_path(gltf_rel)), None, true)
+                let resolved = spec.resolve_path(gltf_rel);
+                let (sz, mt) = media::file_stamp(&resolved);
+                (Scene3dAssetKey::Gltf(resolved, sz, mt), None, true)
             } else {
                 let kind = obj.primitive.unwrap_or(PrimitiveKind::Box);
                 (
@@ -5893,6 +5998,109 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn gpu_engine_hot_reloads_modified_image_and_subtitle_assets() {
+        let mut eng = match GpuEngine::new_with_options(160, 90, false) {
+            Ok(e) => e,
+            Err(e)
+                if std::env::var("OXIDEREEL_ALLOW_NO_GPU").is_ok()
+                    && e == "No suitable GPU adapter found" =>
+            {
+                return
+            }
+            Err(e) => panic!("GPU init failed: {e}"),
+        };
+
+        let tmp = std::env::temp_dir().join(format!(
+            "oxidereel_engine_hotreload_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let img_path = tmp.join("bg.png");
+        let srt_path = tmp.join("cap.srt");
+
+        let write_solid_png = |path: &Path, w: u32, h: u32, rgba: [u8; 4]| {
+            let mut f = File::create(path).unwrap();
+            let mut enc = png::Encoder::new(&mut f, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                pixels.extend_from_slice(&rgba);
+            }
+            writer.write_image_data(&pixels).unwrap();
+        };
+
+        write_solid_png(&img_path, 16, 16, [235, 30, 30, 255]);
+        std::fs::write(&srt_path, "1\n00:00:00,000 --> 00:00:02,000\nALPHA\n").unwrap();
+
+        let spec = FilmSpec {
+            width: 160,
+            height: 90,
+            fps: 30,
+            crt_strength: 0.0,
+            base_dir: Some(tmp.clone()),
+            subtitles: vec![SubtitleTrackSpec {
+                path: Some("cap.srt".to_string()),
+                ..Default::default()
+            }],
+            scenes: vec![SceneSpec {
+                id: "s0".to_string(),
+                duration: 1.0,
+                shader: "bg_pulse".to_string(),
+                layers: vec![LayerSpec {
+                    kind: LayerKind::Image {
+                        source: "bg.png".to_string(),
+                        fit: crate::timeline::FitMode::Cover,
+                        crop: None,
+                        zoom_start: 1.0,
+                        zoom_end: 1.0,
+                        pan_start: [0.0, 0.0],
+                        pan_end: [0.0, 0.0],
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        spec.validate().unwrap();
+
+        let frame_a = eng.render_frame_rgba_checked(&spec, 5).unwrap();
+        let center_idx = ((15 * 160 + 20) * 4) as usize;
+        assert!(
+            frame_a[center_idx] > 180 && frame_a[center_idx + 2] < 80,
+            "initial image must render red, got {:?}",
+            &frame_a[center_idx..center_idx + 4]
+        );
+
+        // Overwrite image (different size -> guaranteed stamp change) and subtitle text.
+        write_solid_png(&img_path, 24, 24, [25, 70, 240, 255]);
+        std::fs::write(
+            &srt_path,
+            "1\n00:00:00,000 --> 00:00:02,000\nUPDATED SUBTITLE TEXT\n",
+        )
+        .unwrap();
+
+        let frame_b = eng.render_frame_rgba_checked(&spec, 5).unwrap();
+        assert!(
+            frame_b[center_idx + 2] > 180 && frame_b[center_idx] < 80,
+            "reused GpuEngine must invalidate static_cache and render updated blue image, got {:?}",
+            &frame_b[center_idx..center_idx + 4]
+        );
+        // Subtitle region near bottom center must also differ after SRT overwrite.
+        let sub_diff = (55..88)
+            .flat_map(|y| (10..150).map(move |x| ((y * 160 + x) * 4) as usize))
+            .filter(|&i| frame_a[i].abs_diff(frame_b[i]) > 20)
+            .count();
+        assert!(sub_diff > 20, "reused GpuEngine must reload modified SRT file");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

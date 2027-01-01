@@ -952,18 +952,35 @@ impl VideoStreamDecoder {
 const DEFAULT_MAX_STATIC_ENTRIES: usize = 16;
 const DEFAULT_MAX_STATIC_BYTES: usize = 64 * 1024 * 1024;
 const MAX_VIDEO_STREAMS: usize = 4;
+const MAX_VIDEO_PROBES: usize = 64;
+
+/// Return a lightweight `(byte_len, mtime_nanos)` stamp for asset cache invalidation on hot-reload.
+pub fn file_stamp(path: &Path) -> (u64, u128) {
+    fs::metadata(path)
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0))
+}
 
 /// Bounded media cache for static images, video probe metadata, streaming video decoders,
 /// and decoded video/sequence frames.
 #[derive(Debug)]
 pub struct MediaCache {
-    static_images: HashMap<PathBuf, RgbaBuffer>,
+    static_images: HashMap<PathBuf, ((u64, u128), RgbaBuffer)>,
     static_order: VecDeque<PathBuf>,
     max_static_entries: usize,
     max_static_bytes: usize,
     current_static_bytes: usize,
-    probes: HashMap<PathBuf, VideoProbeInfo>,
-    frames: HashMap<(PathBuf, u64), RgbaBuffer>,
+    probes: HashMap<PathBuf, ((u64, u128), VideoProbeInfo)>,
+    probe_order: VecDeque<PathBuf>,
+    frames: HashMap<(PathBuf, u64), ((u64, u128), RgbaBuffer)>,
     frame_order: VecDeque<(PathBuf, u64)>,
     max_frame_entries: usize,
     max_frame_bytes: usize,
@@ -989,6 +1006,7 @@ impl MediaCache {
             max_static_bytes: DEFAULT_MAX_STATIC_BYTES,
             current_static_bytes: 0,
             probes: HashMap::new(),
+            probe_order: VecDeque::new(),
             frames: HashMap::new(),
             frame_order: VecDeque::new(),
             max_frame_entries: max_frame_entries.max(1),
@@ -1047,21 +1065,27 @@ impl MediaCache {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
-    /// Load or fetch a cached static image decoded to straight RGBA (bounded LRU).
+    /// Load or fetch a cached static image decoded to straight RGBA (bounded LRU, invalidated on mtime/size change).
     pub fn load_static_image(&mut self, path: &Path) -> Result<&RgbaBuffer, String> {
         let key = Self::canonical_key(path);
-        if !self.static_images.contains_key(&key) {
+        let stamp = file_stamp(path);
+        let hit = self
+            .static_images
+            .get(&key)
+            .map(|(s, _)| *s == stamp && stamp != (0, 0))
+            .unwrap_or(false);
+        if !hit {
             let decoded = decode_static_image(path)?;
-            self.insert_static_image(key.clone(), decoded);
+            self.insert_static_image(key.clone(), stamp, decoded);
         } else if let Some(pos) = self.static_order.iter().position(|k| k == &key) {
             let item = self.static_order.remove(pos).expect("valid index");
             self.static_order.push_back(item);
         }
-        Ok(self.static_images.get(&key).expect("inserted"))
+        Ok(&self.static_images.get(&key).expect("inserted").1)
     }
 
-    fn insert_static_image(&mut self, key: PathBuf, buf: RgbaBuffer) {
-        if let Some(old) = self.static_images.remove(&key) {
+    fn insert_static_image(&mut self, key: PathBuf, stamp: (u64, u128), buf: RgbaBuffer) {
+        if let Some((_, old)) = self.static_images.remove(&key) {
             self.current_static_bytes = self.current_static_bytes.saturating_sub(old.byte_len());
             if let Some(pos) = self.static_order.iter().position(|k| k == &key) {
                 self.static_order.remove(pos);
@@ -1073,7 +1097,7 @@ impl MediaCache {
                 && !self.static_images.is_empty())
         {
             if let Some(oldest) = self.static_order.pop_front() {
-                if let Some(removed) = self.static_images.remove(&oldest) {
+                if let Some((_, removed)) = self.static_images.remove(&oldest) {
                     self.current_static_bytes =
                         self.current_static_bytes.saturating_sub(removed.byte_len());
                 }
@@ -1082,19 +1106,63 @@ impl MediaCache {
             }
         }
         self.current_static_bytes += bytes;
-        self.static_images.insert(key.clone(), buf);
+        self.static_images.insert(key.clone(), (stamp, buf));
         self.static_order.push_back(key);
     }
 
-    /// Probe or fetch cached video metadata.
+    /// Probe or fetch cached video metadata (bounded LRU, invalidated on mtime/size change).
     pub fn probe_video_cached(&mut self, path: &Path) -> Result<VideoProbeInfo, String> {
         let key = Self::canonical_key(path);
-        if let Some(&info) = self.probes.get(&key) {
-            return Ok(info);
+        let stamp = file_stamp(path);
+        if let Some(&(cached_stamp, info)) = self.probes.get(&key) {
+            if cached_stamp == stamp && stamp != (0, 0) {
+                if let Some(pos) = self.probe_order.iter().position(|k| k == &key) {
+                    let item = self.probe_order.remove(pos).expect("valid index");
+                    self.probe_order.push_back(item);
+                }
+                return Ok(info);
+            }
+            // Video file changed on disk: invalidate stale stream and decoded frames for this path.
+            self.video_streams.remove(&key);
+            self.video_stream_order.retain(|p| p != &key);
+            self.evict_frames_for_path(&key);
         }
         let info = probe_video(path)?;
-        self.probes.insert(key, info);
+        self.insert_probe(key, stamp, info);
         Ok(info)
+    }
+
+    fn insert_probe(&mut self, key: PathBuf, stamp: (u64, u128), info: VideoProbeInfo) {
+        if self.probes.remove(&key).is_some() {
+            if let Some(pos) = self.probe_order.iter().position(|k| k == &key) {
+                self.probe_order.remove(pos);
+            }
+        }
+        while self.probes.len() >= MAX_VIDEO_PROBES {
+            if let Some(oldest) = self.probe_order.pop_front() {
+                self.probes.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+        self.probes.insert(key.clone(), (stamp, info));
+        self.probe_order.push_back(key);
+    }
+
+    fn evict_frames_for_path(&mut self, key_path: &Path) {
+        let to_remove: Vec<(PathBuf, u64)> = self
+            .frames
+            .keys()
+            .filter(|(p, _)| p == key_path)
+            .cloned()
+            .collect();
+        for k in to_remove {
+            if let Some((_, removed)) = self.frames.remove(&k) {
+                self.current_frame_bytes =
+                    self.current_frame_bytes.saturating_sub(removed.byte_len());
+            }
+            self.frame_order.retain(|x| x != &k);
+        }
     }
 
     fn decode_video_frame_streaming(
@@ -1162,12 +1230,22 @@ impl MediaCache {
         loop_video: bool,
     ) -> Result<&RgbaBuffer, String> {
         let key_path = Self::canonical_key(path);
-        let probe = if let Some(&info) = self.probes.get(&key_path) {
-            info
+        let stamp = if self.streaming_mode {
+            (0, 0)
         } else {
-            let info = probe_video(path)?;
-            self.probes.insert(key_path.clone(), info);
-            info
+            file_stamp(path)
+        };
+        let probe = if self.streaming_mode {
+            if let Some(&(_, info)) = self.probes.get(&key_path) {
+                info
+            } else {
+                let st = file_stamp(path);
+                let info = probe_video(path)?;
+                self.insert_probe(key_path.clone(), st, info);
+                info
+            }
+        } else {
+            self.probe_video_cached(path)?
         };
         let source_t = compute_video_source_time(
             local_t,
@@ -1182,7 +1260,12 @@ impl MediaCache {
             .max(0.0) as u64;
         let cache_key = (key_path.clone(), frame_idx);
 
-        if !self.frames.contains_key(&cache_key) {
+        let hit = self
+            .frames
+            .get(&cache_key)
+            .map(|(s, _)| self.streaming_mode || (*s == stamp && stamp != (0, 0)))
+            .unwrap_or(false);
+        if !hit {
             if self.streaming_mode {
                 self.frames.clear();
                 self.frame_order.clear();
@@ -1190,11 +1273,11 @@ impl MediaCache {
             }
             let decoded =
                 self.decode_video_frame_streaming(&key_path, path, probe, frame_idx, source_t)?;
-            self.insert_frame(cache_key.clone(), decoded);
+            self.insert_frame(cache_key.clone(), stamp, decoded);
         } else {
             self.touch_frame(&cache_key);
         }
-        Ok(self.frames.get(&cache_key).expect("inserted"))
+        Ok(&self.frames.get(&cache_key).expect("inserted").1)
     }
 
     /// Decode or fetch a cached frame from an image/Blender PNG sequence.
@@ -1218,14 +1301,19 @@ impl MediaCache {
         );
         let formatted = format_sequence_path(pattern, idx);
         let path = resolve_fn(&formatted);
-        let key_path = if self.streaming_mode {
-            path.clone()
+        let (key_path, stamp) = if self.streaming_mode {
+            (path.clone(), (0, 0))
         } else {
-            Self::canonical_key(&path)
+            (Self::canonical_key(&path), file_stamp(&path))
         };
         let cache_key = (key_path, idx as u64);
 
-        if !self.frames.contains_key(&cache_key) {
+        let hit = self
+            .frames
+            .get(&cache_key)
+            .map(|(s, _)| self.streaming_mode || (*s == stamp && stamp != (0, 0)))
+            .unwrap_or(false);
+        if !hit {
             // In sequential streaming mode, drop previous frame BEFORE allocating the new one!
             if self.streaming_mode {
                 self.frames.clear();
@@ -1233,11 +1321,11 @@ impl MediaCache {
                 self.current_frame_bytes = 0;
             }
             let decoded = decode_static_image(&path)?;
-            self.insert_frame(cache_key.clone(), decoded);
+            self.insert_frame(cache_key.clone(), stamp, decoded);
         } else {
             self.touch_frame(&cache_key);
         }
-        Ok(self.frames.get(&cache_key).expect("inserted"))
+        Ok(&self.frames.get(&cache_key).expect("inserted").1)
     }
 
     pub fn cached_frame_count(&self) -> usize {
@@ -1249,6 +1337,7 @@ impl MediaCache {
         self.static_order.clear();
         self.current_static_bytes = 0;
         self.probes.clear();
+        self.probe_order.clear();
         self.frames.clear();
         self.frame_order.clear();
         self.current_frame_bytes = 0;
@@ -1263,8 +1352,8 @@ impl MediaCache {
         }
     }
 
-    fn insert_frame(&mut self, key: (PathBuf, u64), buf: RgbaBuffer) {
-        if let Some(old) = self.frames.remove(&key) {
+    fn insert_frame(&mut self, key: (PathBuf, u64), stamp: (u64, u128), buf: RgbaBuffer) {
+        if let Some((_, old)) = self.frames.remove(&key) {
             self.current_frame_bytes = self.current_frame_bytes.saturating_sub(old.byte_len());
             if let Some(pos) = self.frame_order.iter().position(|k| k == &key) {
                 self.frame_order.remove(pos);
@@ -1280,7 +1369,7 @@ impl MediaCache {
             || (self.current_frame_bytes + bytes > self.max_frame_bytes && !self.frames.is_empty())
         {
             if let Some(oldest) = self.frame_order.pop_front() {
-                if let Some(removed) = self.frames.remove(&oldest) {
+                if let Some((_, removed)) = self.frames.remove(&oldest) {
                     self.current_frame_bytes =
                         self.current_frame_bytes.saturating_sub(removed.byte_len());
                 }
@@ -1289,7 +1378,7 @@ impl MediaCache {
             }
         }
         self.current_frame_bytes += bytes;
-        self.frames.insert(key.clone(), buf);
+        self.frames.insert(key.clone(), (stamp, buf));
         self.frame_order.push_back(key);
     }
 }
@@ -1373,9 +1462,9 @@ mod tests {
     #[test]
     fn media_cache_evicts_when_over_capacity() {
         let mut cache = MediaCache::new(2, 1024 * 1024);
-        cache.insert_frame((PathBuf::from("a.mp4"), 0), RgbaBuffer::new(4, 4));
-        cache.insert_frame((PathBuf::from("a.mp4"), 1), RgbaBuffer::new(4, 4));
-        cache.insert_frame((PathBuf::from("a.mp4"), 2), RgbaBuffer::new(4, 4));
+        cache.insert_frame((PathBuf::from("a.mp4"), 0), (1, 1), RgbaBuffer::new(4, 4));
+        cache.insert_frame((PathBuf::from("a.mp4"), 1), (1, 1), RgbaBuffer::new(4, 4));
+        cache.insert_frame((PathBuf::from("a.mp4"), 2), (1, 1), RgbaBuffer::new(4, 4));
         assert_eq!(cache.cached_frame_count(), 2);
         assert!(!cache.frames.contains_key(&(PathBuf::from("a.mp4"), 0)));
     }
@@ -1384,20 +1473,61 @@ mod tests {
     fn media_cache_streaming_mode_and_bounded_static_images() {
         let mut cache = MediaCache::new(16, 128 * 1024 * 1024);
         cache.set_streaming_mode(true);
-        cache.insert_frame((PathBuf::from("seq"), 0), RgbaBuffer::new(16, 16));
-        cache.insert_frame((PathBuf::from("seq"), 1), RgbaBuffer::new(16, 16));
+        cache.insert_frame((PathBuf::from("seq"), 0), (1, 1), RgbaBuffer::new(16, 16));
+        cache.insert_frame((PathBuf::from("seq"), 1), (1, 1), RgbaBuffer::new(16, 16));
         assert_eq!(cache.cached_frame_count(), 1);
         assert!(cache.frames.contains_key(&(PathBuf::from("seq"), 1)));
 
         // Duplicate key insert must not double-count bytes.
         let bytes_before = cache.current_frame_bytes;
-        cache.insert_frame((PathBuf::from("seq"), 1), RgbaBuffer::new(16, 16));
+        cache.insert_frame((PathBuf::from("seq"), 1), (1, 1), RgbaBuffer::new(16, 16));
         assert_eq!(cache.current_frame_bytes, bytes_before);
 
         // Static image cache must evict once over entry cap.
         for i in 0..24 {
-            cache.insert_static_image(PathBuf::from(format!("img_{i}.png")), RgbaBuffer::new(8, 8));
+            cache.insert_static_image(
+                PathBuf::from(format!("img_{i}.png")),
+                (1, i as u128),
+                RgbaBuffer::new(8, 8),
+            );
         }
         assert!(cache.cached_static_count() <= DEFAULT_MAX_STATIC_ENTRIES);
+    }
+
+    #[test]
+    fn media_cache_invalidates_static_image_on_disk_overwrite() {
+        let tmp = std::env::temp_dir().join(format!(
+            "oxidereel_media_hotreload_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let img_path = tmp.join("tex.png");
+
+        let write_solid_png = |path: &Path, w: u32, h: u32, rgba: [u8; 4]| {
+            let mut f = fs::File::create(path).unwrap();
+            let mut enc = png::Encoder::new(&mut f, w, h);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                pixels.extend_from_slice(&rgba);
+            }
+            writer.write_image_data(&pixels).unwrap();
+        };
+
+        write_solid_png(&img_path, 4, 4, [240, 20, 20, 255]);
+        let mut cache = MediaCache::default();
+        let first = cache.load_static_image(&img_path).unwrap().clone();
+        assert_eq!(&first.data[0..4], &[240, 20, 20, 255]);
+
+        // Overwrite with different dimensions (guaranteed size change even within same FS mtime tick).
+        write_solid_png(&img_path, 6, 6, [20, 80, 245, 255]);
+        let second = cache.load_static_image(&img_path).unwrap().clone();
+        assert_eq!(second.width, 6);
+        assert_eq!(&second.data[0..4], &[20, 80, 245, 255]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

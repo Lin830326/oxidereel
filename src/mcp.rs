@@ -271,8 +271,7 @@ pub fn merge_shards(
                 audio_input_path = Some(guard.path().to_path_buf());
                 _temp_wav_guard = Some(guard);
             }
-        } else if let Some(ref rel_audio) = spec.audio {
-            let resolved = spec.resolve_path(rel_audio);
+        } else if let Some(resolved) = audio::direct_audio_path(&spec) {
             if !resolved.exists() {
                 return Err(format!("Audio file not found: {}", resolved.display()));
             }
@@ -1309,6 +1308,99 @@ mod tests {
         let inplace_err = merge_shards(std::slice::from_ref(&bad_shard), &bad_shard, None, &[])
             .expect_err("in-place overwrite must fail");
         assert!(inplace_err.contains("overwrite input shard"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn merge_shards_preserves_single_unmodified_audio_track() {
+        let tmp = std::env::temp_dir().join(format!(
+            "oxidereel_merge_single_track_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let shard_mp4 = tmp.join("shard_0.mp4");
+        let ffmpeg_ok = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x102030:s=64x64:r=30:d=0.2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&shard_mp4)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ffmpeg_ok {
+            let _ = fs::remove_dir_all(&tmp);
+            return;
+        }
+
+        // Write a 0.25s 440 Hz stereo WAV referenced only via modern `audio_tracks`.
+        let wav_path = tmp.join("bgm.wav");
+        let frames = (audio::SAMPLE_RATE / 4) as usize;
+        let mut samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / audio::SAMPLE_RATE as f32;
+            let v = 0.25 * (2.0 * std::f32::consts::PI * 440.0 * t).sin();
+            samples.push(v);
+            samples.push(v);
+        }
+        audio::write_wav_f32(&wav_path, &samples, audio::SAMPLE_RATE).unwrap();
+
+        let film_path = tmp.join("film.json");
+        fs::write(
+            &film_path,
+            r#"{
+                "title": "Single Track Merge Test",
+                "width": 64,
+                "height": 64,
+                "fps": 30,
+                "audio_tracks": [{ "path": "bgm.wav" }],
+                "scenes": [{ "id": "s0", "duration": 0.2, "shader": "bg_pulse" }]
+            }"#,
+        )
+        .unwrap();
+
+        let merged_mp4 = tmp.join("merged.mp4");
+        let summary = merge_shards(
+            std::slice::from_ref(&shard_mp4),
+            &merged_mp4,
+            Some(&film_path),
+            &[],
+        )
+        .expect("merge_shards must succeed with single audio_track");
+        assert!(
+            summary.has_audio,
+            "single unmodified audio_tracks entry must not be silently dropped during merge"
+        );
+
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=codec_type",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(&merged_mp4)
+            .output()
+            .expect("ffprobe audio check");
+        assert!(probe.status.success());
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), "audio");
 
         let _ = fs::remove_dir_all(&tmp);
     }

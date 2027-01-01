@@ -434,65 +434,6 @@ pub fn write_wav_f32_channels(
     Ok(())
 }
 
-/// Write interleaved stereo `f32` samples as a 16-bit signed PCM WAV file.
-pub fn write_wav_i16(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
-    if sample_rate == 0 {
-        return Err("WAV sample_rate must be > 0".into());
-    }
-    let channels: u16 = CHANNELS as u16;
-    let usable = samples.len() - (samples.len() % CHANNELS);
-    let data_bytes_usize = usable
-        .checked_mul(2)
-        .ok_or_else(|| "WAV file exceeds 4 GB RIFF limit".to_string())?;
-    let data_bytes = u32::try_from(data_bytes_usize)
-        .map_err(|_| "WAV file exceeds 4 GB RIFF limit".to_string())?;
-    let riff_size = 36u32
-        .checked_add(data_bytes)
-        .ok_or_else(|| "WAV file exceeds 4 GB RIFF limit".to_string())?;
-    let block_align = channels * 2;
-    let byte_rate = sample_rate
-        .checked_mul(block_align as u32)
-        .ok_or_else(|| "WAV byte rate exceeds u32 limit".to_string())?;
-
-    let file = File::create(path)
-        .map_err(|e| format!("Failed to create WAV '{}': {}", path.display(), e))?;
-    let mut w = BufWriter::new(file);
-
-    w.write_all(b"RIFF").map_err(|e| e.to_string())?;
-    w.write_all(&riff_size.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(b"WAVE").map_err(|e| e.to_string())?;
-    w.write_all(b"fmt ").map_err(|e| e.to_string())?;
-    w.write_all(&16u32.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&1u16.to_le_bytes()).map_err(|e| e.to_string())?; // PCM
-    w.write_all(&channels.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&sample_rate.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&byte_rate.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&block_align.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(&16u16.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-    w.write_all(b"data").map_err(|e| e.to_string())?;
-    w.write_all(&data_bytes.to_le_bytes())
-        .map_err(|e| e.to_string())?;
-
-    for &s in &samples[..usable] {
-        let clamped = if s.is_finite() {
-            s.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        let q = (clamped * 32767.0).round() as i16;
-        w.write_all(&q.to_le_bytes()).map_err(|e| e.to_string())?;
-    }
-    w.flush().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
 /// Write interleaved stereo `f32` samples to a temporary or output WAV file using
 /// lossless 32-bit IEEE float PCM.
 pub fn write_wav_f32_or_i16(path: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {

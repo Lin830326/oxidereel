@@ -547,7 +547,7 @@ fn eng_11_relative_audio_path_and_ffmpeg_stderr_diagnostics() {
         samples.push(s);
         samples.push(s);
     }
-    audio::write_wav_i16(&wav_path, &samples, 48_000).expect("write test wav");
+    audio::write_wav_f32(&wav_path, &samples, 48_000).expect("write test wav");
 
     let film_path = dir.path().join("film.json");
     let film_json = r#"{

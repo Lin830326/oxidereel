@@ -1,6 +1,6 @@
 //! Pure-Rust glTF 2.0 / GLB loader, procedural 3D primitives, and PBR/SDF scene math.
 
-use crate::timeline::{CameraSpec, MeshObjectSpec, PbrMaterialSpec, PrimitiveKind};
+use crate::timeline::{CameraSpec, PbrMaterialSpec, PrimitiveKind};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::fs;
@@ -593,57 +593,6 @@ pub fn make_torus(
         indices,
         material,
     }
-}
-
-/// Build transformed `MeshData` instances for all `MeshObjectSpec` entries in a `Scene3D` layer.
-pub fn build_scene3d_meshes(
-    objects: &[MeshObjectSpec],
-    resolve_path: impl Fn(&str) -> PathBuf,
-    local_t: f32,
-    beat_pulse: f32,
-) -> Result<Vec<MeshData>, String> {
-    let mut out = Vec::new();
-    for obj in objects {
-        let pos = [
-            obj.position[0].evaluate(local_t, beat_pulse),
-            obj.position[1].evaluate(local_t, beat_pulse),
-            obj.position[2].evaluate(local_t, beat_pulse),
-        ];
-        let rot = [
-            obj.rotation[0].evaluate(local_t, beat_pulse),
-            obj.rotation[1].evaluate(local_t, beat_pulse),
-            obj.rotation[2].evaluate(local_t, beat_pulse),
-        ];
-        let scl = [
-            obj.scale[0].evaluate(local_t, beat_pulse),
-            obj.scale[1].evaluate(local_t, beat_pulse),
-            obj.scale[2].evaluate(local_t, beat_pulse),
-        ];
-        let obj_mat = euler_trs_to_mat4(pos, rot, scl);
-
-        if let Some(ref gltf_rel) = obj.gltf_path {
-            let path = resolve_path(gltf_rel);
-            let mut loaded = load_gltf_cached(&path)?;
-            let def_mat = PbrMaterialSpec::default();
-            let has_override = obj.material.base_color != def_mat.base_color
-                || (obj.material.metallic - def_mat.metallic).abs() > 1e-5
-                || (obj.material.roughness - def_mat.roughness).abs() > 1e-5
-                || obj.material.emissive != def_mat.emissive;
-            for m in &mut loaded {
-                if has_override {
-                    m.material = obj.material.clone();
-                }
-                apply_transform_to_mesh(m, &obj_mat);
-                out.push(m.clone());
-            }
-        } else {
-            let prim = obj.primitive.unwrap_or(PrimitiveKind::Box);
-            let mut mesh = generate_primitive(prim, obj.material.clone());
-            apply_transform_to_mesh(&mut mesh, &obj_mat);
-            out.push(mesh);
-        }
-    }
-    Ok(out)
 }
 
 /// Apply a `Mat4` world transform in-place to a `MeshData` (including normals & winding).
