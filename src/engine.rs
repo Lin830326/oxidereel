@@ -1951,21 +1951,38 @@ impl GpuEngine {
         }
         drop(tx);
 
-        let writer_res = writer_handle
-            .join()
-            .map_err(|_| "FFmpeg writer thread panicked".to_string())?;
+        let writer_res = match writer_handle.join() {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = child.kill();
+                Err("FFmpeg writer thread panicked".to_string())
+            }
+        };
         let status = child.wait().map_err(|e| format!("FFmpeg wait error: {e}"))?;
         let stderr_tail = stderr_handle.join().unwrap_or_default();
+        let stderr_clean = stderr_tail.trim();
 
         if let Some(err) = render_err {
-            return Err(err);
+            let mut parts = vec![err];
+            if let Err(w_err) = writer_res {
+                parts.push(w_err);
+            }
+            if !stderr_clean.is_empty() {
+                parts.push(format!("ffmpeg stderr: {stderr_clean}"));
+            }
+            return Err(parts.join(" | "));
         }
-        writer_res?;
+        if let Err(w_err) = writer_res {
+            if !stderr_clean.is_empty() {
+                return Err(format!("{w_err} (ffmpeg stderr: {stderr_clean})"));
+            }
+            return Err(w_err);
+        }
         if !status.success() {
-            let detail = if stderr_tail.trim().is_empty() {
+            let detail = if stderr_clean.is_empty() {
                 format!("status {status}")
             } else {
-                format!("status {status}: {}", stderr_tail.trim())
+                format!("status {status}: {stderr_clean}")
             };
             return Err(format!("FFmpeg exited with {detail}"));
         }

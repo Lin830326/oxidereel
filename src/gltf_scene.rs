@@ -238,12 +238,12 @@ pub fn inverse_transpose_3x3(m: &Mat4) -> ([[f32; 3]; 3], f32) {
         return ([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], 1.0);
     }
     let inv = 1.0 / det;
-    // Column-major inverse-transpose (cofactor matrix / det, transposed => rows become cols).
+    // Column-major inverse-transpose (cofactor matrix / det: col j holds [c0j, c1j, c2j]).
     (
         [
-            [c00 * inv, c01 * inv, c02 * inv],
-            [c10 * inv, c11 * inv, c12 * inv],
-            [c20 * inv, c21 * inv, c22 * inv],
+            [c00 * inv, c10 * inv, c20 * inv],
+            [c01 * inv, c11 * inv, c21 * inv],
+            [c02 * inv, c12 * inv, c22 * inv],
         ],
         det,
     )
@@ -1679,5 +1679,38 @@ mod tests {
         let proj = perspective_rh(60.0f32.to_radians(), 16.0 / 9.0, 0.1, 100.0);
         let vp = mat4_mul(proj, view);
         assert!(vp[0][0].is_finite());
+    }
+
+    #[test]
+    fn inverse_transpose_rotates_and_scales_normals_correctly() {
+        // Column-major +90 deg rotation around Z: col0=[0,1,0,0], col1=[-1,0,0,0], col2=[0,0,1,0].
+        let rot_z90: Mat4 = [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (nmat, det) = inverse_transpose_3x3(&rot_z90);
+        assert!((det - 1.0).abs() < 1e-4);
+        let p = transform_point(&rot_z90, [1.0, 0.0, 0.0]);
+        let n = transform_normal(&nmat, [1.0, 0.0, 0.0]);
+        assert!((p[0]).abs() < 1e-4 && (p[1] - 1.0).abs() < 1e-4);
+        assert!(
+            (n[0]).abs() < 1e-4 && (n[1] - 1.0).abs() < 1e-4,
+            "normal must rotate +90 deg to [0,1,0], got {:?}",
+            n
+        );
+
+        // Non-uniform scale (2, 1, 1): normal (1, 1, 0) scales inversely to (0.5, 1, 0) normalized.
+        let sc: Mat4 = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let (snmat, _) = inverse_transpose_3x3(&sc);
+        let sn = transform_normal(&snmat, normalize3([1.0, 1.0, 0.0]));
+        let expected = normalize3([0.5, 1.0, 0.0]);
+        assert!((sn[0] - expected[0]).abs() < 1e-4 && (sn[1] - expected[1]).abs() < 1e-4);
     }
 }

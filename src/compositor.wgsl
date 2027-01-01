@@ -288,7 +288,10 @@ fn eval_stage_a(
 
     if (scene_id != 6u) {
         col += accent * exp(-t * 8.0) * 1.1 * intensity;
-        col += accent * smoothstep(max(duration - 0.25, 0.1), duration, t) * 1.2 * intensity;
+        if (duration > 1e-4) {
+            let end_edge0 = min(max(duration - 0.25, 0.0), duration - 1e-4);
+            col += accent * smoothstep(end_edge0, duration, t) * 1.2 * intensity;
+        }
     }
 
     // Custom parameter slots 8..15 (identity when zero)

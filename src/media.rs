@@ -670,7 +670,11 @@ fn tail_stderr(bytes: &[u8]) -> String {
     let start = lines.len().saturating_sub(30);
     let joined = lines[start..].join("\n");
     if joined.len() > 4096 {
-        joined[joined.len() - 4096..].to_string()
+        let mut cut = joined.len() - 4096;
+        while cut < joined.len() && !joined.is_char_boundary(cut) {
+            cut += 1;
+        }
+        joined[cut..].to_string()
     } else {
         joined
     }
@@ -751,18 +755,24 @@ pub fn resolve_sequence_index(
     loop_sequence: bool,
 ) -> u32 {
     let fps = if sequence_fps.is_finite() && sequence_fps > 0.0 {
-        sequence_fps
+        sequence_fps as f64
     } else {
         30.0
     };
-    let offset = (local_t.max(0.0) * fps).floor() as u32;
-    let raw = start_index.saturating_add(offset);
+    let offset_u64 = if local_t.is_finite() && local_t > 0.0 {
+        ((local_t as f64) * fps + 1e-3).floor() as u64
+    } else {
+        0
+    };
+    let raw = (start_index as u64)
+        .saturating_add(offset_u64)
+        .min(u32::MAX as u64) as u32;
 
     match end_index {
         Some(end) if end >= start_index => {
             if loop_sequence {
-                let span = end - start_index + 1;
-                start_index + (offset % span)
+                let span = (end as u64) - (start_index as u64) + 1;
+                ((start_index as u64) + (offset_u64 % span)) as u32
             } else {
                 raw.min(end)
             }
@@ -961,6 +971,32 @@ mod tests {
     fn sequence_index_clamps_and_loops() {
         assert_eq!(resolve_sequence_index(0.5, 24.0, 1, Some(10), false), 10);
         assert_eq!(resolve_sequence_index(0.5, 24.0, 1, Some(10), true), 3);
+    }
+
+    #[test]
+    fn sequence_index_exact_frames_at_24_30_60_fps_and_u32_max_no_overflow() {
+        for fps in [24.0f32, 30.0f32, 60.0f32] {
+            for f in 0..2000u32 {
+                let local_t = (f as f32) / fps;
+                assert_eq!(
+                    resolve_sequence_index(local_t, fps, 1, Some(5000), false),
+                    f + 1,
+                    "dropped/duplicated frame at fps={fps} f={f}"
+                );
+            }
+        }
+        // Must not overflow or panic when end_index == u32::MAX and start_index == 0.
+        assert_eq!(resolve_sequence_index(1.0, 30.0, 0, Some(u32::MAX), true), 30);
+    }
+
+    #[test]
+    fn tail_stderr_handles_multibyte_utf8_without_panic() {
+        // Build >4096 bytes of 3-byte UTF-8 characters so len - 4096 lands mid-char.
+        let payload = "\u{4E2D}\u{6587}".repeat(1000);
+        assert!(payload.len() > 4096);
+        let tailed = tail_stderr(payload.as_bytes());
+        assert!(!tailed.is_empty());
+        assert!(tailed.len() <= 4096);
     }
 
     #[test]
