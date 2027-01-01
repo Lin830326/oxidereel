@@ -18,8 +18,8 @@
   <a href="#why-oxidereel">Why OxideReel</a> ·
   <a href="#v020-capabilities">v0.2.0 Capabilities</a> ·
   <a href="#mcp-tools-reference">MCP Tools (8)</a> ·
-  <a href="docs/DEEP_BENCHMARK_REPORT.md">Deep Benchmark Report</a> ·
-  <a href="docs/ECOSYSTEM_BENCHMARK_REPORT.md">Architecture Report</a>
+  <a href="#contributing">Contributing</a> ·
+  <a href="docs/DEEP_BENCHMARK_REPORT.md">Deep Benchmark Report</a>
 </p>
 
 ---
@@ -223,6 +223,48 @@ Mount `oxidereel mcp` in any stdio MCP client (Claude Code, Cursor, Codex, Antig
 
 ---
 
+---
+
+<a id="contributing"></a>
+
+## Contributing
+
+Contributions, bug reports, shader presets, and cross-platform benchmark runs are very welcome! OxideReel is built in the open to give Rust, AI-agent, and creative-coding workflows a fast, zero-bloat GPU rendering alternative.
+
+### Ways to Contribute
+
+| Channel | Link | Best For |
+| :--- | :--- | :--- |
+| **Bug Reports** | [Open a Bug Report](https://github.com/Lin830326/oxidereel/issues/new?template=bug_report.yml) | Render glitches, GPU/driver edge cases, CLI or MCP errors |
+| **Feature & RFC Ideas** | [Request a Feature](https://github.com/Lin830326/oxidereel/issues/new?template=feature_request.yml) | New shaders, timeline primitives, encoders, or MCP tools |
+| **Open Issues** | [Browse Issues](https://github.com/Lin830326/oxidereel/issues) | Picking up an existing task or discussing design trade-offs |
+| **Pull Requests** | [Submit a PR](https://github.com/Lin830326/oxidereel/pulls) | Bug fixes, optimizations, tests, docs, and new examples |
+| **Security Reports** | [SECURITY.md](SECURITY.md) | Reporting vulnerabilities privately (please do not open public issues) |
+
+### High-Impact `v0.3` Areas (Where Help Is Most Welcome)
+
+- **Zero-LRU Sequential Plate Streaming**: Stream `image_sequence` frames directly to GPU without retaining a large decoded-frame LRU cache (targeting `< 300 MB` streaming RAM).
+- **GPU-Side 3D Instancing (`scene3d.wgsl`)**: Move per-assembly transforms into `model_matrix` uniform/storage buffers to push Native 3D throughput past `60+ fps`.
+- **glTF 2.0 UV `baseColorTexture` Sampling**: Add textured PBR albedo sampling alongside flat/vertex materials in `scene3d.wgsl`.
+- **Optional Hardware Encoders**: Add opt-in FFmpeg encoder flags (`h264_nvenc`, `hevc_videotoolbox`, `h264_vaapi`) while keeping `libx264` as the deterministic default.
+- **Shaders, Languages & Benchmarks**: New WGSL post-processing presets, `CodeCard` syntax highlighters, and reproducible macOS (Apple Silicon Metal) / Linux (Vulkan) benchmark runs.
+
+### Quick Contributor Workflow
+
+1. Fork the repository and create a focused feature/fix branch from `main`.
+2. Keep the core **100% pure Rust** (no C/FFmpeg dev libraries, Node.js, Python, or headless browser runtime dependencies) and all public docs/code in **English**.
+3. Verify locally before opening your PR (use `OXIDEREEL_FORCE_FALLBACK_ADAPTER=1` on headless CI machines without a hardware GPU):
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test -- --test-threads=1
+```
+
+4. Open a [Pull Request](https://github.com/Lin830326/oxidereel/pulls) referencing any related issue. Full guidelines and community standards live in [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+
+---
+
 ## Documentation & Verification
 
 - [Deep 4-Way Ecosystem Benchmark Report (Time, RAM/VRAM, Error Rate, VMAF & 400% Sharpness)](docs/DEEP_BENCHMARK_REPORT.md)
@@ -230,7 +272,6 @@ Mount `oxidereel mcp` in any stdio MCP client (Claude Code, Cursor, Codex, Antig
 - [Local Benchmark Run & Verified Measurements](docs/LOCAL_BENCHMARK_RUN.md)
 - Run the automated test suite: `cargo test` (and `cargo test -- --test-threads=1`)
 - Run the reproducible benchmark suite (Windows PowerShell): `powershell -ExecutionPolicy Bypass -File scripts/run_benchmark.ps1`
-- Contributing & governance: [CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md)
 
 ## License
 
