@@ -29,7 +29,7 @@ struct TransitionUniforms {
     kind: u32,       // 0=Crossfade, 1=Slide, 2=Wipe, 3=Glitch, 4=Dissolve
     progress: f32,
     dir_code: u32,   // 0=left, 1=right, 2=up, 3=down
-    mode_flags: u32, // bit 0: layer_a is RGBE8, bit 1: layer_b is RGBE8, bit 2: layer_a active, bit 3: layer_b active, bit 4: stage_a_rgbe target is B
+    mode_flags: u32, // bit 0: layer_a is RGBE8, bit 1: layer_b is RGBE8, bit 2: layer_a active, bit 3: layer_b active, bit 4: stage_a_rgbe target is B, bit 5: overlay active
     b_scene_id: u32,
     b_time: f32,
     b_duration: f32,
@@ -382,7 +382,7 @@ fn eval_scene_a_ab(uv: vec2<f32>, idx: u32) -> vec3<f32> {
         u.params,
     );
     if ((tr.mode_flags & 4u) != 0u) {
-        let lay = select(sample_layer_a_uv(uv), unpack_rgba(layer_a_rgba[idx]), idx < u.width * u.height);
+        let lay = unpack_rgba(layer_a_rgba[idx]);
         if (lay.a > 0.0) {
             let lin = pow(lay.rgb, vec3<f32>(2.2));
             col = mix(col, lin, lay.a);
@@ -408,7 +408,7 @@ fn eval_scene_b_ab(uv: vec2<f32>, idx: u32) -> vec3<f32> {
         tr.b_params,
     );
     if ((tr.mode_flags & 8u) != 0u) {
-        let lay = select(sample_layer_b_uv(uv), unpack_rgba(layer_b_rgba[idx]), idx < u.width * u.height);
+        let lay = unpack_rgba(layer_b_rgba[idx]);
         if (lay.a > 0.0) {
             let lin = pow(lay.rgb, vec3<f32>(2.2));
             col = mix(col, lin, lay.a);
@@ -570,21 +570,24 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // Stage C: GPU-accelerated Text Overlay & Subtitle Composite + 9-Tap Optical Bloom Glow
-    let ix = i32(gid.x);
-    let iy = i32(gid.y);
-    let ov = sample_overlay(ix, iy);
-    var glow_acc = 0.0;
-    let rad = 5;
-    glow_acc += sample_overlay(ix - rad, iy).a + sample_overlay(ix + rad, iy).a;
-    glow_acc += sample_overlay(ix, iy - rad).a + sample_overlay(ix, iy + rad).a;
-    glow_acc += sample_overlay(ix - rad, iy - rad).a + sample_overlay(ix + rad, iy + rad).a;
-    glow_acc += sample_overlay(ix - rad, iy + rad).a + sample_overlay(ix + rad, iy - rad).a;
-    let intensity_c = max(u.params[0].y, 0.0);
-    let bloom = (glow_acc * 0.125) * 0.72 * intensity_c;
-    let accent_c = rotate_hue(vec3<f32>(u.accent_r, u.accent_g, u.accent_b), u.params[1].w);
-    col *= 1.0 - clamp(bloom * 0.75, 0.0, 0.65);
-    col += accent_c * bloom;
-    col = mix(col, ov.rgb * 1.45, ov.a);
+    // Skip all 9 VRAM reads when overlay is empty (mode_flags bit 5 == 0).
+    if ((tr.mode_flags & 32u) != 0u) {
+        let ix = i32(gid.x);
+        let iy = i32(gid.y);
+        let ov = sample_overlay(ix, iy);
+        var glow_acc = 0.0;
+        let rad = 5;
+        glow_acc += sample_overlay(ix - rad, iy).a + sample_overlay(ix + rad, iy).a;
+        glow_acc += sample_overlay(ix, iy - rad).a + sample_overlay(ix, iy + rad).a;
+        glow_acc += sample_overlay(ix - rad, iy - rad).a + sample_overlay(ix + rad, iy + rad).a;
+        glow_acc += sample_overlay(ix - rad, iy + rad).a + sample_overlay(ix + rad, iy - rad).a;
+        let intensity_c = max(u.params[0].y, 0.0);
+        let bloom = (glow_acc * 0.125) * 0.72 * intensity_c;
+        let accent_c = rotate_hue(vec3<f32>(u.accent_r, u.accent_g, u.accent_b), u.params[1].w);
+        col *= 1.0 - clamp(bloom * 0.75, 0.0, 0.65);
+        col += accent_c * bloom;
+        col = mix(col, ov.rgb * 1.45, ov.a);
+    }
 
     // Stage D: Optional ACES Filmic Tone Mapping + CRT Scanlines + Vignette + 1/2.2 Gamma + sRGB Film Grain
     let exposure = max(u.params[1].x, 0.0);

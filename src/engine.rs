@@ -7,10 +7,9 @@ use crate::gltf_scene::{self, Mat4, Vertex3D};
 use crate::media::{self, MediaCache, RgbaBuffer};
 use crate::subtitle::{self, SubtitleCue, SubtitleFormat};
 use crate::timeline::{
-    shader_name_to_id, BlendMode, CameraSpec, ChromaKeySpec, FilmSpec, FilterSpec, LayerKind,
-    LayerSpec, LightSpec, MaskMode, MeshObjectSpec, PbrMaterialSpec, PrimitiveKind, SceneSpec,
-    SdfNodeSpec, SdfOp, SdfShape, SubtitleTrackSpec, TextAlign, TextOverlay, TransitionKind,
-    TransitionState,
+    shader_name_to_id, BlendMode, CameraSpec, FilmSpec, LayerKind, LayerSpec, LightSpec, MaskMode,
+    MeshObjectSpec, PbrMaterialSpec, PrimitiveKind, SceneSpec, SdfNodeSpec, SdfOp, SdfShape,
+    SubtitleTrackSpec, TextAlign, TextOverlay, TransitionKind, TransitionState,
 };
 use crate::vector;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
@@ -126,6 +125,145 @@ struct InstanceGpu {
 }
 
 const _: () = assert!(std::mem::size_of::<InstanceGpu>() == 144);
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct StageBUniforms {
+    canvas_w: u32,
+    canvas_h: u32,
+    src_w: u32,
+    src_h: u32,
+
+    roi_x0: u32,
+    roi_y0: u32,
+    roi_w: u32,
+    roi_h: u32,
+
+    layer_w: f32,
+    layer_h: f32,
+    opacity: f32,
+    border_radius: f32,
+
+    inv0: [f32; 4],
+    inv1: [f32; 4],
+
+    src_uv: [f32; 4],
+    dst_rect: [f32; 4],
+
+    ck_params: [f32; 4],
+    ck_extra: [f32; 4],
+
+    flt_params0: [f32; 4],
+    flt_params1: [f32; 4],
+
+    flags: u32,
+    blend_mode: u32,
+    mask_mode: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<StageBUniforms>() == 192);
+
+const STAGE_B_FLAG_PIXEL_ALIGNED: u32 = 1;
+const STAGE_B_FLAG_SOURCE_IDENTITY: u32 = 2;
+const STAGE_B_FLAG_CHROMA_KEY: u32 = 4;
+const STAGE_B_FLAG_FILTERS: u32 = 8;
+const STAGE_B_FLAG_DST_RGBE: u32 = 16;
+
+const MAX_STAGE_B_STATIC_ENTRIES: usize = 8;
+const MAX_STAGE_B_STATIC_BYTES: usize = 64 * 1024 * 1024;
+
+struct StaticGpuSrcEntry {
+    buf: wgpu::Buffer,
+    byte_len: usize,
+}
+
+struct StageBGpuState {
+    pipeline: wgpu::ComputePipeline,
+    bgl: wgpu::BindGroupLayout,
+    u_buf: wgpu::Buffer,
+    dummy_mask_buf: wgpu::Buffer,
+    mask_buf: Option<wgpu::Buffer>,
+    dynamic_src_buf: wgpu::Buffer,
+    dynamic_src_cap: u64,
+    static_cache: HashMap<u64, StaticGpuSrcEntry>,
+    static_order: VecDeque<u64>,
+    static_bytes: usize,
+}
+
+impl StageBGpuState {
+    fn ensure_dynamic_src(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, data: &[u8]) {
+        let need = (data.len() as u64).max(4);
+        if need > self.dynamic_src_cap {
+            let new_cap = need.next_power_of_two();
+            self.dynamic_src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stage-b-dyn-src"),
+                size: new_cap,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.dynamic_src_cap = new_cap;
+        }
+        if !data.is_empty() {
+            queue.write_buffer(&self.dynamic_src_buf, 0, data);
+        }
+    }
+
+    fn ensure_static_src(&mut self, device: &wgpu::Device, key: u64, data: &[u8]) {
+        if self.static_cache.contains_key(&key) {
+            if let Some(pos) = self.static_order.iter().position(|&k| k == key) {
+                self.static_order.remove(pos);
+                self.static_order.push_back(key);
+            }
+            return;
+        }
+        let byte_len = data.len();
+        while (self.static_cache.len() >= MAX_STAGE_B_STATIC_ENTRIES
+            || self.static_bytes + byte_len > MAX_STAGE_B_STATIC_BYTES)
+            && !self.static_order.is_empty()
+        {
+            if let Some(old_k) = self.static_order.pop_front() {
+                if let Some(removed) = self.static_cache.remove(&old_k) {
+                    self.static_bytes = self.static_bytes.saturating_sub(removed.byte_len);
+                }
+            }
+        }
+        let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("stage-b-static-src"),
+            contents: if data.is_empty() { &[0u8; 4] } else { data },
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        self.static_bytes += byte_len;
+        self.static_cache
+            .insert(key, StaticGpuSrcEntry { buf, byte_len });
+        self.static_order.push_back(key);
+    }
+
+    fn ensure_mask_buf(&mut self, device: &wgpu::Device, byte_len: u64) {
+        if self.mask_buf.is_none() {
+            self.mask_buf = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("stage-b-mask"),
+                size: byte_len.max(4),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StageBSrcRef {
+    Dynamic,
+    Static(u64),
+    Scene3d,
+}
+
+#[derive(Clone, Copy)]
+enum StageBDstTarget {
+    LayerA,
+    LayerB,
+    Mask,
+}
 
 // ---------------------------------------------------------------------------
 // Engine State & Overlay Cache Signature
@@ -270,6 +408,7 @@ pub struct GpuEngine {
     readback_buf: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     scene3d_gpu: Scene3dGpuState,
+    stage_b_gpu: StageBGpuState,
     width: u32,
     height: u32,
     gpu_name: String,
@@ -282,9 +421,6 @@ pub struct GpuEngine {
     layer_raster_cache: BoundedRasterCache,
     overlay_cpu: Vec<u8>,
     last_overlay_sig: OverlaySig,
-    layer_a_cpu: Vec<u8>,
-    layer_b_cpu: Vec<u8>,
-    srgb_to_lin: [f32; 256],
 }
 
 fn env_force_fallback() -> bool {
@@ -543,16 +679,12 @@ impl GpuEngine {
         });
 
         let scene3d_gpu = create_scene3d_pipelines(&device);
+        let stage_b_gpu = create_stage_b_pipeline(&device, byte_len);
 
         let default_font_bytes = load_system_font()?;
 
         let overlay_cpu = vec![0u8; byte_len as usize];
         queue.write_buffer(&overlay_buf, 0, &overlay_cpu);
-
-        let mut srgb_to_lin = [0.0f32; 256];
-        for (i, slot) in srgb_to_lin.iter_mut().enumerate() {
-            *slot = (i as f32 / 255.0).powf(2.2);
-        }
 
         Ok(Self {
             device,
@@ -571,6 +703,7 @@ impl GpuEngine {
             readback_buf,
             bind_group,
             scene3d_gpu,
+            stage_b_gpu,
             width,
             height,
             gpu_name,
@@ -586,9 +719,6 @@ impl GpuEngine {
             ),
             overlay_cpu,
             last_overlay_sig: OverlaySig::Uninitialized,
-            layer_a_cpu: Vec::new(),
-            layer_b_cpu: Vec::new(),
-            srgb_to_lin,
         })
     }
 
@@ -937,7 +1067,12 @@ impl GpuEngine {
                 beat_pulse,
             );
 
-            let mut mode_flags = 0u32;
+            let overlay_flag = if matches!(self.last_overlay_sig, OverlaySig::Empty) {
+                0u32
+            } else {
+                32u32
+            };
+            let mut mode_flags = overlay_flag;
             let (a_has_layers, a_needs_rgbe) =
                 inspect_scene_layers(tr.outgoing_scene, tr.outgoing_local_t);
             let (b_has_layers, b_needs_rgbe) =
@@ -954,26 +1089,17 @@ impl GpuEngine {
                     )?
                 {
                     mode_flags |= 4;
-                } else if a_needs_rgbe {
-                    let stage_a = self.capture_stage_a_rgbe(&out_u, &zero_tr_uniforms())?;
-                    self.layer_a_cpu = self.composite_scene_layers_over_stage_a(
-                        spec,
-                        tr.outgoing_scene,
-                        tr.outgoing_local_t,
-                        beat_pulse,
-                        &stage_a,
-                    )?;
-                    mode_flags |= 1 | 4;
-                    self.queue.write_buffer(&self.layer_a_buf, 0, &self.layer_a_cpu);
                 } else {
-                    self.layer_a_cpu = self.composite_scene_layers_rgba(
+                    self.composite_scene_layers_gpu(
                         spec,
                         tr.outgoing_scene,
+                        &out_u,
                         tr.outgoing_local_t,
                         beat_pulse,
+                        a_needs_rgbe,
+                        false,
                     )?;
-                    mode_flags |= 4;
-                    self.queue.write_buffer(&self.layer_a_buf, 0, &self.layer_a_cpu);
+                    mode_flags |= if a_needs_rgbe { 1 | 4 } else { 4 };
                 }
             }
 
@@ -988,26 +1114,17 @@ impl GpuEngine {
                     )?
                 {
                     mode_flags |= 8;
-                } else if b_needs_rgbe {
-                    let stage_b = self.capture_stage_a_rgbe(&in_u, &zero_tr_uniforms())?;
-                    self.layer_b_cpu = self.composite_scene_layers_over_stage_a(
-                        spec,
-                        tr.incoming_scene,
-                        tr.incoming_local_t,
-                        beat_pulse,
-                        &stage_b,
-                    )?;
-                    mode_flags |= 2 | 8;
-                    self.queue.write_buffer(&self.layer_b_buf, 0, &self.layer_b_cpu);
                 } else {
-                    self.layer_b_cpu = self.composite_scene_layers_rgba(
+                    self.composite_scene_layers_gpu(
                         spec,
                         tr.incoming_scene,
+                        &in_u,
                         tr.incoming_local_t,
                         beat_pulse,
+                        b_needs_rgbe,
+                        true,
                     )?;
-                    mode_flags |= 8;
-                    self.queue.write_buffer(&self.layer_b_buf, 0, &self.layer_b_cpu);
+                    mode_flags |= if b_needs_rgbe { 2 | 8 } else { 8 };
                 }
             }
 
@@ -1028,8 +1145,13 @@ impl GpuEngine {
                 beat_pulse,
             );
 
+            let overlay_flag = if matches!(self.last_overlay_sig, OverlaySig::Empty) {
+                0u32
+            } else {
+                32u32
+            };
             let (has_layers, needs_rgbe) = inspect_scene_layers(res.scene, res.local_t);
-            let mut mode_flags = 0u32;
+            let mut mode_flags = overlay_flag;
 
             if has_layers {
                 if !needs_rgbe
@@ -1042,26 +1164,17 @@ impl GpuEngine {
                     )?
                 {
                     mode_flags |= 4;
-                } else if needs_rgbe {
-                    let stage_a = self.capture_stage_a_rgbe(&u, &zero_tr_uniforms())?;
-                    self.layer_a_cpu = self.composite_scene_layers_over_stage_a(
-                        spec,
-                        res.scene,
-                        res.local_t,
-                        beat_pulse,
-                        &stage_a,
-                    )?;
-                    mode_flags |= 1 | 4;
-                    self.queue.write_buffer(&self.layer_a_buf, 0, &self.layer_a_cpu);
                 } else {
-                    self.layer_a_cpu = self.composite_scene_layers_rgba(
+                    self.composite_scene_layers_gpu(
                         spec,
                         res.scene,
+                        &u,
                         res.local_t,
                         beat_pulse,
+                        needs_rgbe,
+                        false,
                     )?;
-                    mode_flags |= 4;
-                    self.queue.write_buffer(&self.layer_a_buf, 0, &self.layer_a_cpu);
+                    mode_flags |= if needs_rgbe { 1 | 4 } else { 4 };
                 }
             }
 
@@ -1077,17 +1190,6 @@ impl GpuEngine {
     pub fn render_frame_rgba(&mut self, spec: &FilmSpec, frame_idx: u32) -> Vec<u8> {
         self.render_frame_rgba_checked(spec, frame_idx)
             .unwrap_or_else(|err| panic!("render_frame_rgba failed at frame {frame_idx}: {err}"))
-    }
-
-    fn capture_stage_a_rgbe(
-        &self,
-        u: &Uniforms,
-        tr_u: &TransitionUniforms,
-    ) -> Result<Vec<u8>, String> {
-        let byte_len = (self.width as u64) * (self.height as u64) * 4;
-        self.queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(u));
-        self.queue.write_buffer(&self.tr_uniform_buf, 0, bytemuck::bytes_of(tr_u));
-        self.dispatch_and_readback(&self.stage_a_pipeline, byte_len)
     }
 
     fn dispatch_and_readback(
@@ -1125,189 +1227,211 @@ impl GpuEngine {
     }
 
     // -----------------------------------------------------------------------
-    // Stage B: Hierarchical Layer Tree Evaluation & Compositing
+    // Stage B: GPU-Accelerated Hierarchical Layer Tree Compositor (src/stage_b.wgsl)
     // -----------------------------------------------------------------------
 
-    fn composite_scene_layers_rgba(
+    #[allow(clippy::too_many_arguments)]
+    fn composite_scene_layers_gpu(
         &mut self,
         spec: &FilmSpec,
         scene: &SceneSpec,
+        stage_a_u: &Uniforms,
         local_t: f32,
         beat_pulse: f32,
-    ) -> Result<Vec<u8>, String> {
-        let px_count = (self.width as usize) * (self.height as usize);
-        let mut out_rgba: Vec<u8> = Vec::new();
+        needs_rgbe: bool,
+        to_layer_b: bool,
+    ) -> Result<(), String> {
+        let byte_len = (self.width as u64) * (self.height as u64) * 4;
         let evaluated = self.prepare_layer_hierarchy(scene, local_t, beat_pulse);
         let draw_order = sorted_drawable_indices(scene, &evaluated);
+        let active: Vec<usize> = draw_order
+            .into_iter()
+            .filter(|&i| evaluated[i].world_opacity > 1e-4)
+            .collect();
 
-        let mut mask_cache: HashMap<usize, TransformedLayer> = HashMap::new();
-        let id_to_idx = build_layer_id_map(scene);
-
-        let mut canvas_empty = true;
-        for idx in draw_order {
+        // Ultra-fast 1:1 full-frame opaque raster upload shortcut (skips Stage B compute pass!)
+        if !needs_rgbe && active.len() == 1 {
+            let idx = active[0];
             let layer = &scene.layers[idx];
             let ev = &evaluated[idx];
-            if ev.world_opacity <= 1e-4 {
-                continue;
-            }
-            let mut xformed =
-                self.render_and_transform_layer(spec, scene, layer, ev, local_t, beat_pulse)?;
-            if let Some(ref mask_id) = layer.mask_layer {
-                let mask_idx = *id_to_idx
-                    .get(mask_id.as_str())
-                    .ok_or_else(|| format!("Unknown mask_layer '{mask_id}'"))?;
-                if let std::collections::hash_map::Entry::Vacant(e) = mask_cache.entry(mask_idx) {
-                    let mask_layer = &scene.layers[mask_idx];
-                    let mask_ev = &evaluated[mask_idx];
-                    let rendered = self.render_and_transform_layer(
-                        spec,
-                        scene,
-                        mask_layer,
-                        mask_ev,
-                        local_t,
-                        beat_pulse,
-                    )?;
-                    e.insert(rendered);
-                }
-                if let Some(mask_buf) = mask_cache.get(&mask_idx) {
-                    apply_mask_to_transformed(&mut xformed, mask_buf, layer.mask_mode);
-                }
-            }
-            if canvas_empty
-                && xformed.x0 == 0
-                && xformed.y0 == 0
-                && xformed.width == self.width
-                && xformed.height == self.height
+            if layer.mask_layer.is_none()
+                && layer.chroma_key.is_none()
+                && layer.filters.is_none()
+                && layer.border_radius <= 0.0
+                && ev.world_opacity >= 0.999
+                && ev.layer_w.round() as u32 == self.width
+                && ev.layer_h.round() as u32 == self.height
+                && is_identity_affine(&ev.world_mat)
+                && self.try_direct_upload_1to1_layer(spec, scene, layer, local_t, to_layer_b)?
             {
-                // Move full-frame layer buffer directly without allocating + copying!
-                out_rgba = xformed.data;
-                canvas_empty = false;
-            } else {
-                if canvas_empty {
-                    out_rgba.resize(px_count * 4, 0);
-                }
-                blend_transformed_normal_rgba(&mut out_rgba, self.width, self.height, &xformed);
-                canvas_empty = false;
+                return Ok(());
             }
         }
 
-        if out_rgba.is_empty() {
-            out_rgba.resize(px_count * 4, 0);
+        let dst_target = if to_layer_b {
+            StageBDstTarget::LayerB
+        } else {
+            StageBDstTarget::LayerA
+        };
+
+        // Initialize destination canvas on GPU (zero CPU readback / Maintain::Wait!)
+        if needs_rgbe {
+            let tr_u = zero_tr_uniforms();
+            self.queue
+                .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(stage_a_u));
+            self.queue
+                .write_buffer(&self.tr_uniform_buf, 0, bytemuck::bytes_of(&tr_u));
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stage-a-rgbe-gpu"),
+                });
+            {
+                let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("stage-a-rgbe-pass"),
+                    timestamp_writes: None,
+                });
+                cp.set_pipeline(&self.stage_a_pipeline);
+                cp.set_bind_group(0, &self.bind_group, &[]);
+                cp.dispatch_workgroups(self.width.div_ceil(16), self.height.div_ceil(16), 1);
+            }
+            let dst_buf = if to_layer_b {
+                &self.layer_b_buf
+            } else {
+                &self.layer_a_buf
+            };
+            enc.copy_buffer_to_buffer(&self.storage_buf, 0, dst_buf, 0, byte_len);
+            self.queue.submit(Some(enc.finish()));
+        } else {
+            let mut enc = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("stage-b-clear"),
+                });
+            let dst_buf = if to_layer_b {
+                &self.layer_b_buf
+            } else {
+                &self.layer_a_buf
+            };
+            enc.clear_buffer(dst_buf, 0, None);
+            self.queue.submit(Some(enc.finish()));
         }
-        Ok(out_rgba)
-    }
 
-    fn composite_scene_layers_over_stage_a(
-        &mut self,
-        spec: &FilmSpec,
-        scene: &SceneSpec,
-        local_t: f32,
-        beat_pulse: f32,
-        stage_a_rgbe: &[u8],
-    ) -> Result<Vec<u8>, String> {
-        let px_count = (self.width as usize) * (self.height as usize);
-        let mut lin_canvas = vec![[0.0f32; 3]; px_count];
-        for (i, &chunk) in stage_a_rgbe.as_chunks::<4>().0.iter().enumerate() {
-            lin_canvas[i] = unpack_rgbe_cpu(chunk);
+        if active.is_empty() {
+            return Ok(());
         }
 
-        let evaluated = self.prepare_layer_hierarchy(scene, local_t, beat_pulse);
-        let draw_order = sorted_drawable_indices(scene, &evaluated);
-
-        let mut mask_cache: HashMap<usize, TransformedLayer> = HashMap::new();
         let id_to_idx = build_layer_id_map(scene);
+        let mut rendered_mask_idx: Option<usize> = None;
 
-        for idx in draw_order {
+        for idx in active {
             let layer = &scene.layers[idx];
             let ev = &evaluated[idx];
-            if ev.world_opacity <= 1e-4 {
-                continue;
-            }
-            let mut xformed =
-                self.render_and_transform_layer(spec, scene, layer, ev, local_t, beat_pulse)?;
-            if let Some(ref mask_id) = layer.mask_layer {
+
+            let mask_mode_opt = if let Some(ref mask_id) = layer.mask_layer {
                 let mask_idx = *id_to_idx
                     .get(mask_id.as_str())
                     .ok_or_else(|| format!("Unknown mask_layer '{mask_id}'"))?;
-                if let std::collections::hash_map::Entry::Vacant(e) = mask_cache.entry(mask_idx) {
+                if rendered_mask_idx != Some(mask_idx) {
+                    self.stage_b_gpu.ensure_mask_buf(&self.device, byte_len);
+                    let mut clear_enc =
+                        self.device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("stage-b-mask-clear"),
+                            });
+                    if let Some(ref mb) = self.stage_b_gpu.mask_buf {
+                        clear_enc.clear_buffer(mb, 0, None);
+                    }
+                    self.queue.submit(Some(clear_enc.finish()));
+
                     let mask_layer = &scene.layers[mask_idx];
                     let mask_ev = &evaluated[mask_idx];
-                    let rendered = self.render_and_transform_layer(
-                        spec,
-                        scene,
-                        mask_layer,
-                        mask_ev,
-                        local_t,
-                        beat_pulse,
-                    )?;
-                    e.insert(rendered);
+                    if mask_ev.world_opacity > 1e-4 {
+                        self.dispatch_stage_b_layer(
+                            spec,
+                            scene,
+                            mask_layer,
+                            mask_ev,
+                            local_t,
+                            beat_pulse,
+                            StageBDstTarget::Mask,
+                            false,
+                            BlendMode::Normal,
+                            None,
+                        )?;
+                    }
+                    rendered_mask_idx = Some(mask_idx);
                 }
-                if let Some(mask_buf) = mask_cache.get(&mask_idx) {
-                    apply_mask_to_transformed(&mut xformed, mask_buf, layer.mask_mode);
-                }
-            }
-            blend_transformed_linear(
-                &mut lin_canvas,
-                self.width,
-                &xformed,
-                layer.blend_mode,
-                &self.srgb_to_lin,
-            );
-        }
+                Some(layer.mask_mode)
+            } else {
+                None
+            };
 
-        let mut out_rgbe = vec![0u8; px_count * 4];
-        for (i, &col) in lin_canvas.iter().enumerate() {
-            let packed = pack_rgbe_cpu(col);
-            let off = i * 4;
-            out_rgbe[off..off + 4].copy_from_slice(&packed);
-        }
-        Ok(out_rgbe)
-    }
-
-    fn prepare_layer_hierarchy(
-        &self,
-        scene: &SceneSpec,
-        local_t: f32,
-        beat_pulse: f32,
-    ) -> Vec<EvaluatedLayer> {
-        let n = scene.layers.len();
-        let id_to_idx = build_layer_id_map(scene);
-        let mut cache: Vec<Option<EvaluatedLayer>> = vec![None; n];
-        for i in 0..n {
-            resolve_layer_recursive(
-                i,
+            self.dispatch_stage_b_layer(
+                spec,
                 scene,
-                &id_to_idx,
+                layer,
+                ev,
                 local_t,
                 beat_pulse,
-                self.width as f32,
-                self.height as f32,
-                &mut cache,
-            );
+                dst_target,
+                needs_rgbe,
+                layer.blend_mode,
+                mask_mode_opt,
+            )?;
         }
-        cache
-            .into_iter()
-            .map(|opt| opt.unwrap_or_else(EvaluatedLayer::empty))
-            .collect()
+
+        Ok(())
     }
 
-    fn render_and_transform_layer(
+    fn try_direct_upload_1to1_layer(
         &mut self,
         spec: &FilmSpec,
         scene: &SceneSpec,
         layer: &LayerSpec,
-        ev: &EvaluatedLayer,
         local_t: f32,
-        beat_pulse: f32,
-    ) -> Result<TransformedLayer, String> {
-        let lw = ev.layer_w.round().max(1.0) as u32;
-        let lh = ev.layer_h.round().max(1.0) as u32;
+        to_layer_b: bool,
+    ) -> Result<bool, String> {
         let eff_end = layer.effective_end(scene.duration);
         let layer_dur = (eff_end - layer.start).max(1e-4);
         let layer_t = (local_t - layer.start).max(0.0);
         let layer_prog = (layer_t / layer_dur).clamp(0.0, 1.0);
+        let dst_buf = if to_layer_b {
+            &self.layer_b_buf
+        } else {
+            &self.layer_a_buf
+        };
 
-        let mut buf = match &layer.kind {
+        let check_and_upload = |src: &RgbaBuffer,
+                                fit,
+                                crop,
+                                zoom_start,
+                                zoom_end,
+                                pan_start,
+                                pan_end|
+         -> bool {
+            let tf = media::compute_source_transform(
+                src.width,
+                src.height,
+                self.width,
+                self.height,
+                fit,
+                crop,
+                zoom_start,
+                zoom_end,
+                pan_start,
+                pan_end,
+                layer_prog,
+            );
+            if is_source_identity(src.width, src.height, self.width, self.height, &tf) {
+                self.queue.write_buffer(dst_buf, 0, &src.data);
+                true
+            } else {
+                false
+            }
+        };
+
+        match &layer.kind {
             LayerKind::Image {
                 source,
                 fit,
@@ -1319,18 +1443,15 @@ impl GpuEngine {
             } => {
                 let path = spec.resolve_path(source);
                 let src = self.media_cache.load_static_image(&path)?;
-                media::sample_transformed(
+                Ok(check_and_upload(
                     src,
-                    lw,
-                    lh,
                     *fit,
                     *crop,
                     *zoom_start,
                     *zoom_end,
                     *pan_start,
                     *pan_end,
-                    layer_prog,
-                )
+                ))
             }
             LayerKind::ImageSequence {
                 pattern,
@@ -1355,18 +1476,15 @@ impl GpuEngine {
                     *end_index,
                     *loop_sequence,
                 )?;
-                media::sample_transformed(
+                Ok(check_and_upload(
                     src,
-                    lw,
-                    lh,
                     *fit,
                     *crop,
                     *zoom_start,
                     *zoom_end,
                     *pan_start,
                     *pan_end,
-                    layer_prog,
-                )
+                ))
             }
             LayerKind::Video {
                 source,
@@ -1390,8 +1508,119 @@ impl GpuEngine {
                     *playback_rate,
                     *loop_video,
                 )?;
-                media::sample_transformed(
+                Ok(check_and_upload(
                     src,
+                    *fit,
+                    *crop,
+                    *zoom_start,
+                    *zoom_end,
+                    *pan_start,
+                    *pan_end,
+                ))
+            }
+            _ => Ok(false),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_stage_b_layer(
+        &mut self,
+        spec: &FilmSpec,
+        scene: &SceneSpec,
+        layer: &LayerSpec,
+        ev: &EvaluatedLayer,
+        local_t: f32,
+        beat_pulse: f32,
+        dst_target: StageBDstTarget,
+        dst_is_rgbe: bool,
+        blend_mode: BlendMode,
+        mask_mode: Option<MaskMode>,
+    ) -> Result<(), String> {
+        let Some(inv) = ev.world_mat.invert() else {
+            return Ok(());
+        };
+        if ev.world_opacity <= 1e-4 {
+            return Ok(());
+        }
+
+        let lw = ev.layer_w.round().max(1.0) as u32;
+        let lh = ev.layer_h.round().max(1.0) as u32;
+        let sw = lw as f32;
+        let sh = lh as f32;
+
+        // Compute screen ROI bounding box
+        let pixel_aligned = is_pixel_aligned_affine(&ev.world_mat);
+        let (x0, y0, x1, y1) = if pixel_aligned {
+            let ox = ev.world_mat.tx.round() as i32;
+            let oy = ev.world_mat.ty.round() as i32;
+            let dx0 = ox.max(0).min(self.width as i32) as u32;
+            let dy0 = oy.max(0).min(self.height as i32) as u32;
+            let dx1 = (ox + lw as i32).max(0).min(self.width as i32) as u32;
+            let dy1 = (oy + lh as i32).max(0).min(self.height as i32) as u32;
+            (dx0, dy0, dx1, dy1)
+        } else {
+            let corners = [
+                ev.world_mat.transform_pt(0.0, 0.0),
+                ev.world_mat.transform_pt(sw, 0.0),
+                ev.world_mat.transform_pt(sw, sh),
+                ev.world_mat.transform_pt(0.0, sh),
+            ];
+            let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+            let max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
+            let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+            let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
+            let dx0 = min_x.floor().max(0.0).min(self.width as f32) as u32;
+            let dy0 = min_y.floor().max(0.0).min(self.height as f32) as u32;
+            let dx1 = max_x.ceil().max(0.0).min(self.width as f32) as u32;
+            let dy1 = max_y.ceil().max(0.0).min(self.height as f32) as u32;
+            (dx0, dy0, dx1, dy1)
+        };
+
+        if x0 >= x1 || y0 >= y1 {
+            return Ok(());
+        }
+        let roi_w = x1 - x0;
+        let roi_h = y1 - y0;
+
+        let eff_end = layer.effective_end(scene.duration);
+        let layer_dur = (eff_end - layer.start).max(1e-4);
+        let layer_t = (local_t - layer.start).max(0.0);
+        let layer_prog = (layer_t / layer_dur).clamp(0.0, 1.0);
+        let blur_rad = layer
+            .filters
+            .as_ref()
+            .filter(|f| f.blur > 0.5)
+            .map(|f| (f.blur.round() as i32).clamp(1, 32));
+        let max_src_bytes = self
+            .adapter_limits
+            .max_buffer_size
+            .min(self.adapter_limits.max_storage_buffer_binding_size as u64);
+
+        let mut enc = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("stage-b-layer-enc"),
+            });
+
+        // Phase 1 (&mut self): prepare/upload source RGBA buffer on GPU
+        let (src_ref, src_w, src_h, src_uv, dst_rect, source_identity) = match &layer.kind {
+            LayerKind::Image {
+                source,
+                fit,
+                crop,
+                zoom_start,
+                zoom_end,
+                pan_start,
+                pan_end,
+            } => {
+                let path = spec.resolve_path(source);
+                let src = self.media_cache.load_static_image(&path)?;
+                if src.width == 0 || src.height == 0 {
+                    return Ok(());
+                }
+                let tf = media::compute_source_transform(
+                    src.width,
+                    src.height,
                     lw,
                     lh,
                     *fit,
@@ -1401,7 +1630,193 @@ impl GpuEngine {
                     *pan_start,
                     *pan_end,
                     layer_prog,
-                )
+                );
+                if blur_rad.is_some() || (src.data.len() as u64) > max_src_bytes {
+                    let mut buf = media::sample_transformed(
+                        src,
+                        lw,
+                        lh,
+                        *fit,
+                        *crop,
+                        *zoom_start,
+                        *zoom_end,
+                        *pan_start,
+                        *pan_end,
+                        layer_prog,
+                    );
+                    if let Some(rad) = blur_rad {
+                        box_blur_rgba(&mut buf, rad);
+                    }
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                    (
+                        StageBSrcRef::Dynamic,
+                        buf.width,
+                        buf.height,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                } else {
+                    let mut h = DefaultHasher::new();
+                    "stage_b_img".hash(&mut h);
+                    path.hash(&mut h);
+                    src.width.hash(&mut h);
+                    src.height.hash(&mut h);
+                    let key = h.finish();
+                    let w = src.width;
+                    let h_px = src.height;
+                    let id_flag = is_source_identity(w, h_px, lw, lh, &tf);
+                    self.stage_b_gpu.ensure_static_src(&self.device, key, &src.data);
+                    (StageBSrcRef::Static(key), w, h_px, tf.src_uv, tf.dst_rect, id_flag)
+                }
+            }
+            LayerKind::ImageSequence {
+                pattern,
+                sequence_fps,
+                start_index,
+                end_index,
+                loop_sequence,
+                fit,
+                crop,
+                zoom_start,
+                zoom_end,
+                pan_start,
+                pan_end,
+            } => {
+                let seq_fps = sequence_fps.unwrap_or(spec.fps as f32);
+                let src = self.media_cache.load_sequence_frame(
+                    pattern,
+                    |rel| spec.resolve_path(rel),
+                    layer_t,
+                    seq_fps,
+                    *start_index,
+                    *end_index,
+                    *loop_sequence,
+                )?;
+                if src.width == 0 || src.height == 0 {
+                    return Ok(());
+                }
+                let tf = media::compute_source_transform(
+                    src.width,
+                    src.height,
+                    lw,
+                    lh,
+                    *fit,
+                    *crop,
+                    *zoom_start,
+                    *zoom_end,
+                    *pan_start,
+                    *pan_end,
+                    layer_prog,
+                );
+                if blur_rad.is_some() || (src.data.len() as u64) > max_src_bytes {
+                    let mut buf = media::sample_transformed(
+                        src,
+                        lw,
+                        lh,
+                        *fit,
+                        *crop,
+                        *zoom_start,
+                        *zoom_end,
+                        *pan_start,
+                        *pan_end,
+                        layer_prog,
+                    );
+                    if let Some(rad) = blur_rad {
+                        box_blur_rgba(&mut buf, rad);
+                    }
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                    (
+                        StageBSrcRef::Dynamic,
+                        buf.width,
+                        buf.height,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                } else {
+                    let w = src.width;
+                    let h_px = src.height;
+                    let id_flag = is_source_identity(w, h_px, lw, lh, &tf);
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &src.data);
+                    (StageBSrcRef::Dynamic, w, h_px, tf.src_uv, tf.dst_rect, id_flag)
+                }
+            }
+            LayerKind::Video {
+                source,
+                trim_start,
+                trim_end,
+                loop_video,
+                playback_rate,
+                fit,
+                crop,
+                zoom_start,
+                zoom_end,
+                pan_start,
+                pan_end,
+            } => {
+                let path = spec.resolve_path(source);
+                let src = self.media_cache.load_video_frame(
+                    &path,
+                    layer_t,
+                    *trim_start,
+                    *trim_end,
+                    *playback_rate,
+                    *loop_video,
+                )?;
+                if src.width == 0 || src.height == 0 {
+                    return Ok(());
+                }
+                let tf = media::compute_source_transform(
+                    src.width,
+                    src.height,
+                    lw,
+                    lh,
+                    *fit,
+                    *crop,
+                    *zoom_start,
+                    *zoom_end,
+                    *pan_start,
+                    *pan_end,
+                    layer_prog,
+                );
+                if blur_rad.is_some() || (src.data.len() as u64) > max_src_bytes {
+                    let mut buf = media::sample_transformed(
+                        src,
+                        lw,
+                        lh,
+                        *fit,
+                        *crop,
+                        *zoom_start,
+                        *zoom_end,
+                        *pan_start,
+                        *pan_end,
+                        layer_prog,
+                    );
+                    if let Some(rad) = blur_rad {
+                        box_blur_rgba(&mut buf, rad);
+                    }
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                    (
+                        StageBSrcRef::Dynamic,
+                        buf.width,
+                        buf.height,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                } else {
+                    let w = src.width;
+                    let h_px = src.height;
+                    let id_flag = is_source_identity(w, h_px, lw, lh, &tf);
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &src.data);
+                    (StageBSrcRef::Dynamic, w, h_px, tf.src_uv, tf.dst_rect, id_flag)
+                }
             }
             LayerKind::CodeCard {
                 code,
@@ -1430,7 +1845,6 @@ impl GpuEngine {
                 } else {
                     String::new()
                 };
-
                 let resolved_font = font_path.as_deref().map(|fp| spec.resolve_path(fp));
                 if !self.code_font_cache.contains_key(&resolved_font) {
                     let loaded = MonospaceFontSet::load(resolved_font.as_deref())?;
@@ -1456,9 +1870,7 @@ impl GpuEngine {
                 padding.to_bits().hash(&mut hasher);
                 ((scroll * 2.0).round() as i32).hash(&mut hasher);
                 let cache_key = hasher.finish();
-                if let Some(hit) = self.layer_raster_cache.get(cache_key) {
-                    hit.clone()
-                } else {
+                if self.layer_raster_cache.get(cache_key).is_none() {
                     let fonts = self
                         .code_font_cache
                         .get(&resolved_font)
@@ -1480,8 +1892,39 @@ impl GpuEngine {
                         scroll_y: scroll,
                     };
                     let rendered = code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?;
-                    self.layer_raster_cache.insert(cache_key, rendered.clone());
-                    rendered
+                    self.layer_raster_cache.insert(cache_key, rendered);
+                }
+                let hit = self
+                    .layer_raster_cache
+                    .get(cache_key)
+                    .expect("code_card cached");
+                if let Some(rad) = blur_rad {
+                    let mut buf = hit.clone();
+                    box_blur_rgba(&mut buf, rad);
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                    (
+                        StageBSrcRef::Dynamic,
+                        buf.width,
+                        buf.height,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                } else {
+                    let w = hit.width;
+                    let h_px = hit.height;
+                    let data_ref = hit.data.as_slice();
+                    self.stage_b_gpu
+                        .ensure_static_src(&self.device, cache_key, data_ref);
+                    (
+                        StageBSrcRef::Static(cache_key),
+                        w,
+                        h_px,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
                 }
             }
             LayerKind::Vector { paths } => {
@@ -1493,12 +1936,41 @@ impl GpuEngine {
                     s.hash(&mut hasher);
                 }
                 let cache_key = hasher.finish();
-                if let Some(hit) = self.layer_raster_cache.get(cache_key) {
-                    hit.clone()
-                } else {
+                if self.layer_raster_cache.get(cache_key).is_none() {
                     let rendered = vector::render_vector_paths(paths, lw, lh)?;
-                    self.layer_raster_cache.insert(cache_key, rendered.clone());
-                    rendered
+                    self.layer_raster_cache.insert(cache_key, rendered);
+                }
+                let hit = self
+                    .layer_raster_cache
+                    .get(cache_key)
+                    .expect("vector cached");
+                if let Some(rad) = blur_rad {
+                    let mut buf = hit.clone();
+                    box_blur_rgba(&mut buf, rad);
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                    (
+                        StageBSrcRef::Dynamic,
+                        buf.width,
+                        buf.height,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                } else {
+                    let w = hit.width;
+                    let h_px = hit.height;
+                    let data_ref = hit.data.as_slice();
+                    self.stage_b_gpu
+                        .ensure_static_src(&self.device, cache_key, data_ref);
+                    (
+                        StageBSrcRef::Static(cache_key),
+                        w,
+                        h_px,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
                 }
             }
             LayerKind::Scene3D {
@@ -1507,37 +1979,246 @@ impl GpuEngine {
                 sdf_nodes,
                 lights,
                 background,
-            } => self.render_scene3d_layer(
-                spec,
-                lw,
-                lh,
-                camera,
-                meshes,
-                sdf_nodes,
-                lights,
-                *background,
-                local_t,
-                beat_pulse,
-            )?,
+            } => {
+                if let Some(rad) = blur_rad {
+                    let mut buf = self.render_scene3d_layer(
+                        spec,
+                        lw,
+                        lh,
+                        camera,
+                        meshes,
+                        sdf_nodes,
+                        lights,
+                        *background,
+                        local_t,
+                        beat_pulse,
+                    )?;
+                    box_blur_rgba(&mut buf, rad);
+                    self.stage_b_gpu
+                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                    (
+                        StageBSrcRef::Dynamic,
+                        buf.width,
+                        buf.height,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                } else {
+                    self.encode_scene3d_passes(
+                        &mut enc,
+                        spec,
+                        lw,
+                        lh,
+                        camera,
+                        meshes,
+                        sdf_nodes,
+                        lights,
+                        *background,
+                        local_t,
+                        beat_pulse,
+                    )?;
+                    (
+                        StageBSrcRef::Scene3d,
+                        lw,
+                        lh,
+                        [0.0, 0.0, 1.0, 1.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        true,
+                    )
+                }
+            }
         };
 
-        if let Some(ref ck) = layer.chroma_key {
-            apply_chroma_key(&mut buf, ck);
+        // Phase 2 (&self): build uniforms, bind buffers, dispatch Stage B compute pass
+        let mut flags = 0u32;
+        if pixel_aligned {
+            flags |= STAGE_B_FLAG_PIXEL_ALIGNED;
         }
-        if let Some(ref flt) = layer.filters {
-            apply_filters(&mut buf, flt);
+        if source_identity {
+            flags |= STAGE_B_FLAG_SOURCE_IDENTITY;
         }
-        if layer.border_radius > 0.0 {
-            apply_border_radius(&mut buf, layer.border_radius);
+        let (ck_params, ck_extra) = if let Some(ref ck) = layer.chroma_key {
+            flags |= STAGE_B_FLAG_CHROMA_KEY;
+            let kr = ck.color[0] as f32 / 255.0;
+            let kg = ck.color[1] as f32 / 255.0;
+            let kb = ck.color[2] as f32 / 255.0;
+            let key_cb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb;
+            let key_cr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb;
+            let green_dom = if ck.color[1] >= ck.color[0] && ck.color[1] >= ck.color[2] {
+                1.0
+            } else {
+                0.0
+            };
+            (
+                [key_cb, key_cr, ck.similarity.max(0.0), ck.smoothness.max(1e-4)],
+                [ck.spill.clamp(0.0, 1.0), green_dom, 0.0, 0.0],
+            )
+        } else {
+            ([0.0; 4], [0.0; 4])
+        };
+
+        let (flt_params0, flt_params1) = if let Some(ref flt) = layer.filters {
+            let has_color = (flt.brightness - 1.0).abs() > 1e-4
+                || (flt.contrast - 1.0).abs() > 1e-4
+                || (flt.saturation - 1.0).abs() > 1e-4
+                || flt.grayscale > 1e-4
+                || flt.sepia > 1e-4
+                || flt.vignette > 1e-4;
+            if has_color {
+                flags |= STAGE_B_FLAG_FILTERS;
+            }
+            (
+                [
+                    flt.brightness.max(0.0),
+                    flt.contrast,
+                    flt.saturation,
+                    flt.grayscale.clamp(0.0, 1.0),
+                ],
+                [flt.sepia.clamp(0.0, 1.0), flt.vignette.max(0.0), 0.0, 0.0],
+            )
+        } else {
+            ([1.0, 1.0, 1.0, 0.0], [0.0; 4])
+        };
+
+        if dst_is_rgbe {
+            flags |= STAGE_B_FLAG_DST_RGBE;
         }
 
-        Ok(warp_layer_affine(
-            buf,
-            &ev.world_mat,
-            ev.world_opacity,
-            self.width,
-            self.height,
-        ))
+        let blend_code = match blend_mode {
+            BlendMode::Normal => 0,
+            BlendMode::Multiply => 1,
+            BlendMode::Screen => 2,
+            BlendMode::Overlay => 3,
+            BlendMode::Add => 4,
+        };
+        let mask_code = match mask_mode {
+            None => 0,
+            Some(MaskMode::Alpha) => 1,
+            Some(MaskMode::InvertedAlpha) => 2,
+            Some(MaskMode::Luma) => 3,
+        };
+
+        let sb_u = StageBUniforms {
+            canvas_w: self.width,
+            canvas_h: self.height,
+            src_w,
+            src_h,
+            roi_x0: x0,
+            roi_y0: y0,
+            roi_w,
+            roi_h,
+            layer_w: sw,
+            layer_h: sh,
+            opacity: ev.world_opacity,
+            border_radius: layer.border_radius.max(0.0),
+            inv0: [inv.a, inv.c, inv.tx, 0.0],
+            inv1: [inv.b, inv.d, inv.ty, 0.0],
+            src_uv,
+            dst_rect,
+            ck_params,
+            ck_extra,
+            flt_params0,
+            flt_params1,
+            flags,
+            blend_mode: blend_code,
+            mask_mode: mask_code,
+            _pad: 0,
+        };
+        self.queue
+            .write_buffer(&self.stage_b_gpu.u_buf, 0, bytemuck::bytes_of(&sb_u));
+
+        let src_buf: &wgpu::Buffer = match src_ref {
+            StageBSrcRef::Dynamic => &self.stage_b_gpu.dynamic_src_buf,
+            StageBSrcRef::Static(k) => &self.stage_b_gpu.static_cache[&k].buf,
+            StageBSrcRef::Scene3d => {
+                &self
+                    .scene3d_gpu
+                    .rt_cache
+                    .as_ref()
+                    .expect("scene3d rt_cache initialized")
+                    .out_buf
+            }
+        };
+        let mask_buf: &wgpu::Buffer = if mask_code != 0 {
+            self.stage_b_gpu
+                .mask_buf
+                .as_ref()
+                .expect("mask_buf allocated")
+        } else {
+            &self.stage_b_gpu.dummy_mask_buf
+        };
+        let dst_buf: &wgpu::Buffer = match dst_target {
+            StageBDstTarget::LayerA => &self.layer_a_buf,
+            StageBDstTarget::LayerB => &self.layer_b_buf,
+            StageBDstTarget::Mask => self
+                .stage_b_gpu
+                .mask_buf
+                .as_ref()
+                .expect("mask_buf allocated"),
+        };
+
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("stage-b-bg"),
+            layout: &self.stage_b_gpu.bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.stage_b_gpu.u_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: src_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: mask_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: dst_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("stage-b-pass"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.stage_b_gpu.pipeline);
+            cp.set_bind_group(0, &bg, &[]);
+            cp.dispatch_workgroups(roi_w.div_ceil(16), roi_h.div_ceil(16), 1);
+        }
+        self.queue.submit(Some(enc.finish()));
+        Ok(())
+    }
+
+    fn prepare_layer_hierarchy(
+        &self,
+        scene: &SceneSpec,
+        local_t: f32,
+        beat_pulse: f32,
+    ) -> Vec<EvaluatedLayer> {
+        let n = scene.layers.len();
+        let id_to_idx = build_layer_id_map(scene);
+        let mut cache: Vec<Option<EvaluatedLayer>> = vec![None; n];
+        for i in 0..n {
+            resolve_layer_recursive(
+                i,
+                scene,
+                &id_to_idx,
+                local_t,
+                beat_pulse,
+                self.width as f32,
+                self.height as f32,
+                &mut cache,
+            );
+        }
+        cache
+            .into_iter()
+            .map(|opt| opt.unwrap_or_else(EvaluatedLayer::empty))
+            .collect()
     }
 
     // -----------------------------------------------------------------------
@@ -2918,6 +3599,146 @@ fn create_scene3d_sdf_bg(
     })
 }
 
+fn create_stage_b_pipeline(device: &wgpu::Device, initial_src_cap: u64) -> StageBGpuState {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("oxidereel-stage-b"),
+        source: wgpu::ShaderSource::Wgsl(include_str!("stage_b.wgsl").into()),
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("stage-b-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 3,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+
+    let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("stage-b-pl"),
+        bind_group_layouts: &[&bgl],
+        push_constant_ranges: &[],
+    });
+
+    let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("stage-b-pipeline"),
+        layout: Some(&pl),
+        module: &shader,
+        entry_point: Some("main"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
+    let u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stage-b-u"),
+        size: std::mem::size_of::<StageBUniforms>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    let dummy_mask_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stage-b-dummy-mask"),
+        size: 16,
+        usage: wgpu::BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    });
+
+    let dynamic_src_cap = initial_src_cap.max(64);
+    let dynamic_src_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("stage-b-dyn-src"),
+        size: dynamic_src_cap,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+
+    StageBGpuState {
+        pipeline,
+        bgl,
+        u_buf,
+        dummy_mask_buf,
+        mask_buf: None,
+        dynamic_src_buf,
+        dynamic_src_cap,
+        static_cache: HashMap::new(),
+        static_order: VecDeque::new(),
+        static_bytes: 0,
+    }
+}
+
+#[inline]
+fn is_pixel_aligned_affine(m: &Mat3) -> bool {
+    (m.a - 1.0).abs() < 1e-4
+        && (m.d - 1.0).abs() < 1e-4
+        && m.b.abs() < 1e-4
+        && m.c.abs() < 1e-4
+        && (m.tx - m.tx.round()).abs() < 0.05
+        && (m.ty - m.ty.round()).abs() < 0.05
+}
+
+#[inline]
+fn is_identity_affine(m: &Mat3) -> bool {
+    is_pixel_aligned_affine(m) && m.tx.abs() < 0.05 && m.ty.abs() < 0.05
+}
+
+#[inline]
+fn is_source_identity(
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    tf: &media::SourceTransform,
+) -> bool {
+    let [u0, v0, u1, v1] = tf.src_uv;
+    let [dx0, dy0, dx1, dy1] = tf.dst_rect;
+    src_w == dst_w
+        && src_h == dst_h
+        && u0.abs() < 1e-5
+        && v0.abs() < 1e-5
+        && (u1 - 1.0).abs() < 1e-5
+        && (v1 - 1.0).abs() < 1e-5
+        && dx0.abs() < 1e-5
+        && dy0.abs() < 1e-5
+        && (dx1 - 1.0).abs() < 1e-5
+        && (dy1 - 1.0).abs() < 1e-5
+}
+
 // ---------------------------------------------------------------------------
 // Uniform & Params Mapping Helpers (§3.1)
 // ---------------------------------------------------------------------------
@@ -3740,14 +4561,6 @@ impl EvaluatedLayer {
     }
 }
 
-struct TransformedLayer {
-    x0: u32,
-    y0: u32,
-    width: u32,
-    height: u32,
-    data: Vec<u8>,
-}
-
 fn inspect_scene_layers(scene: &SceneSpec, local_t: f32) -> (bool, bool) {
     let mut any_drawable = false;
     let mut any_non_normal = false;
@@ -3870,145 +4683,32 @@ fn resolve_layer_recursive(
     ev
 }
 
-fn apply_chroma_key(buf: &mut RgbaBuffer, ck: &ChromaKeySpec) {
-    let kr = ck.color[0] as f32 / 255.0;
-    let kg = ck.color[1] as f32 / 255.0;
-    let kb = ck.color[2] as f32 / 255.0;
-    let key_cb = -0.168736 * kr - 0.331264 * kg + 0.5 * kb;
-    let key_cr = 0.5 * kr - 0.418688 * kg - 0.081312 * kb;
-    let sim = ck.similarity.max(0.0);
-    let smooth = ck.smoothness.max(1e-4);
-    let spill = ck.spill.clamp(0.0, 1.0);
-    let green_dominant = ck.color[1] >= ck.color[0] && ck.color[1] >= ck.color[2];
-
-    for px in buf.data.as_chunks_mut::<4>().0 {
-        if px[3] == 0 {
-            continue;
-        }
-        let r = px[0] as f32 / 255.0;
-        let mut g = px[1] as f32 / 255.0;
-        let mut b = px[2] as f32 / 255.0;
-        let cb = -0.168736 * r - 0.331264 * g + 0.5 * b;
-        let cr = 0.5 * r - 0.418688 * g - 0.081312 * b;
-        let dist = ((cb - key_cb).powi(2) + (cr - key_cr).powi(2)).sqrt();
-        let u = ((dist - sim) / smooth).clamp(0.0, 1.0);
-        let mask = u * u * (3.0 - 2.0 * u);
-
-        if spill > 0.0 {
-            if green_dominant {
-                let avg = 0.5 * (r + b);
-                if g > avg {
-                    g = g - (g - avg) * spill;
-                }
-            } else {
-                let avg = 0.5 * (r + g);
-                if b > avg {
-                    b = b - (b - avg) * spill;
-                }
-            }
-        }
-
-        px[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-        px[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-        px[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
-        px[3] = ((px[3] as f32) * mask).round().clamp(0.0, 255.0) as u8;
-    }
-}
-
-fn apply_filters(buf: &mut RgbaBuffer, flt: &FilterSpec) {
-    if flt.blur > 0.5 {
-        let rad = (flt.blur.round() as i32).clamp(1, 32);
-        box_blur_rgba(buf, rad);
-    }
-
-    let bright = flt.brightness.max(0.0);
-    let contrast = flt.contrast;
-    let sat = flt.saturation;
-    let gray = flt.grayscale.clamp(0.0, 1.0);
-    let sepia = flt.sepia.clamp(0.0, 1.0);
-    let vig = flt.vignette.max(0.0);
-    let w = buf.width.max(1) as f32;
-    let h = buf.height.max(1) as f32;
-
-    for y in 0..buf.height {
-        let ny = (y as f32 + 0.5) / h * 2.0 - 1.0;
-        for x in 0..buf.width {
-            let idx = ((y * buf.width + x) * 4) as usize;
-            if buf.data[idx + 3] == 0 {
-                continue;
-            }
-            let mut r = (buf.data[idx] as f32 / 255.0) * bright;
-            let mut g = (buf.data[idx + 1] as f32 / 255.0) * bright;
-            let mut b = (buf.data[idx + 2] as f32 / 255.0) * bright;
-
-            if (contrast - 1.0).abs() > 1e-4 {
-                r = (r - 0.5) * contrast + 0.5;
-                g = (g - 0.5) * contrast + 0.5;
-                b = (b - 0.5) * contrast + 0.5;
-            }
-            if (sat - 1.0).abs() > 1e-4 || gray > 1e-4 {
-                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                if (sat - 1.0).abs() > 1e-4 {
-                    r = luma + (r - luma) * sat;
-                    g = luma + (g - luma) * sat;
-                    b = luma + (b - luma) * sat;
-                }
-                if gray > 1e-4 {
-                    let luma2 = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    r = r + (luma2 - r) * gray;
-                    g = g + (luma2 - g) * gray;
-                    b = b + (luma2 - b) * gray;
-                }
-            }
-            if sepia > 1e-4 {
-                let sr = (r * 0.393 + g * 0.769 + b * 0.189).min(1.0);
-                let sg = (r * 0.349 + g * 0.686 + b * 0.168).min(1.0);
-                let sb = (r * 0.272 + g * 0.534 + b * 0.131).min(1.0);
-                r += (sr - r) * sepia;
-                g += (sg - g) * sepia;
-                b += (sb - b) * sepia;
-            }
-            if vig > 1e-4 {
-                let nx = (x as f32 + 0.5) / w * 2.0 - 1.0;
-                let d2 = nx * nx + ny * ny;
-                let factor = (1.0 - d2 * 0.35 * vig).clamp(0.05, 1.0);
-                r *= factor;
-                g *= factor;
-                b *= factor;
-            }
-
-            buf.data[idx] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
-            buf.data[idx + 1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
-            buf.data[idx + 2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-}
-
+/// Separable O(1)-per-pixel sliding-window premultiplied RGBA box blur.
 fn box_blur_rgba(buf: &mut RgbaBuffer, rad: i32) {
-    let w = buf.width as i32;
-    let h = buf.height as i32;
-    if w == 0 || h == 0 || rad <= 0 {
+    let w = buf.width as usize;
+    let h = buf.height as usize;
+    let r = rad.max(0) as usize;
+    if w == 0 || h == 0 || r == 0 {
         return;
     }
     let mut temp = vec![0u8; buf.data.len()];
 
-    // Horizontal pass
+    // Horizontal O(1) sliding-window pass
     for y in 0..h {
+        let row_off = y * w * 4;
+        let mut acc = [0.0f64; 4];
+        let init_end = r.min(w - 1);
+        let mut cnt = (init_end + 1) as f64;
+        for sx in 0..=init_end {
+            let idx = row_off + sx * 4;
+            let a = buf.data[idx + 3] as f64 / 255.0;
+            acc[0] += buf.data[idx] as f64 * a;
+            acc[1] += buf.data[idx + 1] as f64 * a;
+            acc[2] += buf.data[idx + 2] as f64 * a;
+            acc[3] += buf.data[idx + 3] as f64;
+        }
         for x in 0..w {
-            let mut acc = [0.0f32; 4];
-            let mut cnt = 0.0f32;
-            let x0 = (x - rad).max(0);
-            let x1 = (x + rad).min(w - 1);
-            for sx in x0..=x1 {
-                let idx = ((y * w + sx) * 4) as usize;
-                let a = buf.data[idx + 3] as f32 / 255.0;
-                acc[0] += buf.data[idx] as f32 * a;
-                acc[1] += buf.data[idx + 1] as f32 * a;
-                acc[2] += buf.data[idx + 2] as f32 * a;
-                acc[3] += buf.data[idx + 3] as f32;
-                cnt += 1.0;
-            }
-            let out_idx = ((y * w + x) * 4) as usize;
+            let out_idx = row_off + x * 4;
             let avg_a = acc[3] / cnt;
             if avg_a > 1e-3 {
                 let inv_a = 255.0 / (avg_a * cnt);
@@ -4017,26 +4717,47 @@ fn box_blur_rgba(buf: &mut RgbaBuffer, rad: i32) {
                 temp[out_idx + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
                 temp[out_idx + 3] = avg_a.round().clamp(0.0, 255.0) as u8;
             }
+            let add_x = x + 1 + r;
+            if add_x < w {
+                let idx = row_off + add_x * 4;
+                let a = buf.data[idx + 3] as f64 / 255.0;
+                acc[0] += buf.data[idx] as f64 * a;
+                acc[1] += buf.data[idx + 1] as f64 * a;
+                acc[2] += buf.data[idx + 2] as f64 * a;
+                acc[3] += buf.data[idx + 3] as f64;
+                cnt += 1.0;
+            }
+            if x >= r {
+                let idx = row_off + (x - r) * 4;
+                let a = buf.data[idx + 3] as f64 / 255.0;
+                acc[0] -= buf.data[idx] as f64 * a;
+                acc[1] -= buf.data[idx + 1] as f64 * a;
+                acc[2] -= buf.data[idx + 2] as f64 * a;
+                acc[3] -= buf.data[idx + 3] as f64;
+                cnt -= 1.0;
+            }
         }
     }
 
-    // Vertical pass
+    // Vertical row-major O(1) sliding-window pass (cache-friendly!)
+    let mut col_acc = vec![[0.0f64; 4]; w];
+    let init_end_y = r.min(h - 1);
+    let mut cnt = (init_end_y + 1) as f64;
+    for sy in 0..=init_end_y {
+        let row_off = sy * w * 4;
+        for (x, acc) in col_acc.iter_mut().enumerate() {
+            let idx = row_off + x * 4;
+            let a = temp[idx + 3] as f64 / 255.0;
+            acc[0] += temp[idx] as f64 * a;
+            acc[1] += temp[idx + 1] as f64 * a;
+            acc[2] += temp[idx + 2] as f64 * a;
+            acc[3] += temp[idx + 3] as f64;
+        }
+    }
     for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0f32; 4];
-            let mut cnt = 0.0f32;
-            let y0 = (y - rad).max(0);
-            let y1 = (y + rad).min(h - 1);
-            for sy in y0..=y1 {
-                let idx = ((sy * w + x) * 4) as usize;
-                let a = temp[idx + 3] as f32 / 255.0;
-                acc[0] += temp[idx] as f32 * a;
-                acc[1] += temp[idx + 1] as f32 * a;
-                acc[2] += temp[idx + 2] as f32 * a;
-                acc[3] += temp[idx + 3] as f32;
-                cnt += 1.0;
-            }
-            let out_idx = ((y * w + x) * 4) as usize;
+        let out_row = y * w * 4;
+        for (x, acc) in col_acc.iter_mut().enumerate() {
+            let out_idx = out_row + x * 4;
             let avg_a = acc[3] / cnt;
             if avg_a > 1e-3 {
                 let inv_a = 255.0 / (avg_a * cnt);
@@ -4048,420 +4769,35 @@ fn box_blur_rgba(buf: &mut RgbaBuffer, rad: i32) {
                 buf.data[out_idx..out_idx + 4].fill(0);
             }
         }
-    }
-}
-
-fn apply_border_radius(buf: &mut RgbaBuffer, radius: f32) {
-    let w = buf.width as f32;
-    let h = buf.height as f32;
-    let r = radius.max(0.0).min(w.min(h) * 0.5);
-    if r <= 0.0 {
-        return;
-    }
-    let cx = w * 0.5;
-    let cy = h * 0.5;
-    let hx = (w * 0.5 - r).max(0.0);
-    let hy = (h * 0.5 - r).max(0.0);
-
-    for y in 0..buf.height {
-        let py = y as f32 + 0.5;
-        let dy = (py - cy).abs() - hy;
-        for x in 0..buf.width {
-            let px = x as f32 + 0.5;
-            let dx = (px - cx).abs() - hx;
-            let out_d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
-            let in_d = dx.max(dy).min(0.0);
-            let sdf = out_d + in_d - r;
-            let cov = (0.5 - sdf).clamp(0.0, 1.0);
-            if cov < 1.0 {
-                let idx = ((y * buf.width + x) * 4) as usize;
-                buf.data[idx + 3] = ((buf.data[idx + 3] as f32) * cov).round().clamp(0.0, 255.0) as u8;
+        let add_y = y + 1 + r;
+        if add_y < h {
+            let row_off = add_y * w * 4;
+            for (x, acc) in col_acc.iter_mut().enumerate() {
+                let idx = row_off + x * 4;
+                let a = temp[idx + 3] as f64 / 255.0;
+                acc[0] += temp[idx] as f64 * a;
+                acc[1] += temp[idx + 1] as f64 * a;
+                acc[2] += temp[idx + 2] as f64 * a;
+                acc[3] += temp[idx + 3] as f64;
             }
+            cnt += 1.0;
+        }
+        if y >= r {
+            let row_off = (y - r) * w * 4;
+            for (x, acc) in col_acc.iter_mut().enumerate() {
+                let idx = row_off + x * 4;
+                let a = temp[idx + 3] as f64 / 255.0;
+                acc[0] -= temp[idx] as f64 * a;
+                acc[1] -= temp[idx + 1] as f64 * a;
+                acc[2] -= temp[idx + 2] as f64 * a;
+                acc[3] -= temp[idx + 3] as f64;
+            }
+            cnt -= 1.0;
         }
     }
 }
 
-fn warp_layer_affine(
-    src: RgbaBuffer,
-    world_mat: &Mat3,
-    opacity: f32,
-    canvas_w: u32,
-    canvas_h: u32,
-) -> TransformedLayer {
-    let Some(inv) = world_mat.invert() else {
-        return TransformedLayer {
-            x0: 0,
-            y0: 0,
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        };
-    };
-    if opacity <= 1e-4 || src.width == 0 || src.height == 0 {
-        return TransformedLayer {
-            x0: 0,
-            y0: 0,
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        };
-    }
-
-    // Fast path: exact pixel-aligned unscaled translation (zero bilinear blur, crisp 1:1 text/plates!)
-    if (world_mat.a - 1.0).abs() < 1e-4
-        && (world_mat.d - 1.0).abs() < 1e-4
-        && world_mat.b.abs() < 1e-4
-        && world_mat.c.abs() < 1e-4
-        && (world_mat.tx - world_mat.tx.round()).abs() < 0.05
-        && (world_mat.ty - world_mat.ty.round()).abs() < 0.05
-    {
-        let ox = world_mat.tx.round() as i32;
-        let oy = world_mat.ty.round() as i32;
-        let dst_x0 = ox.max(0).min(canvas_w as i32);
-        let dst_y0 = oy.max(0).min(canvas_h as i32);
-        let dst_x1 = (ox + src.width as i32).max(0).min(canvas_w as i32);
-        let dst_y1 = (oy + src.height as i32).max(0).min(canvas_h as i32);
-        if dst_x0 >= dst_x1 || dst_y0 >= dst_y1 {
-            return TransformedLayer {
-                x0: 0,
-                y0: 0,
-                width: 0,
-                height: 0,
-                data: Vec::new(),
-            };
-        }
-        let roi_w = (dst_x1 - dst_x0) as u32;
-        let roi_h = (dst_y1 - dst_y0) as u32;
-        let src_x0 = (dst_x0 - ox) as usize;
-        let src_y0 = (dst_y0 - oy) as usize;
-        let full_opacity = opacity >= 0.999;
-
-        // Exact full-frame zero-copy move (avoids 8.3 MB/33.2 MB clone per frame!)
-        if full_opacity && src_x0 == 0 && src_y0 == 0 && roi_w == src.width && roi_h == src.height {
-            return TransformedLayer {
-                x0: dst_x0 as u32,
-                y0: dst_y0 as u32,
-                width: roi_w,
-                height: roi_h,
-                data: src.data,
-            };
-        }
-
-        let mut data = vec![0u8; (roi_w as usize) * (roi_h as usize) * 4];
-        let op_u32 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-        let src_stride = (src.width as usize) * 4;
-        let dst_stride = (roi_w as usize) * 4;
-        for ry in 0..(roi_h as usize) {
-            let s_row = (src_y0 + ry) * src_stride + src_x0 * 4;
-            let d_row = ry * dst_stride;
-            if full_opacity {
-                data[d_row..d_row + dst_stride].copy_from_slice(&src.data[s_row..s_row + dst_stride]);
-            } else {
-                for rx in 0..(roi_w as usize) {
-                    let si = s_row + rx * 4;
-                    let di = d_row + rx * 4;
-                    data[di] = src.data[si];
-                    data[di + 1] = src.data[si + 1];
-                    data[di + 2] = src.data[si + 2];
-                    data[di + 3] = ((src.data[si + 3] as u32 * op_u32 + 127) / 255) as u8;
-                }
-            }
-        }
-        return TransformedLayer {
-            x0: dst_x0 as u32,
-            y0: dst_y0 as u32,
-            width: roi_w,
-            height: roi_h,
-            data,
-        };
-    }
-
-    let sw = src.width as f32;
-    let sh = src.height as f32;
-    let corners = [
-        world_mat.transform_pt(0.0, 0.0),
-        world_mat.transform_pt(sw, 0.0),
-        world_mat.transform_pt(sw, sh),
-        world_mat.transform_pt(0.0, sh),
-    ];
-
-    let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
-    let max_x = corners.iter().map(|c| c.0).fold(f32::NEG_INFINITY, f32::max);
-    let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
-    let max_y = corners.iter().map(|c| c.1).fold(f32::NEG_INFINITY, f32::max);
-
-    let x0 = (min_x.floor() as i32 - 1).max(0) as u32;
-    let y0 = (min_y.floor() as i32 - 1).max(0) as u32;
-    let x1 = ((max_x.ceil() as i32 + 1).min(canvas_w as i32)).max(0) as u32;
-    let y1 = ((max_y.ceil() as i32 + 1).min(canvas_h as i32)).max(0) as u32;
-
-    if x0 >= x1 || y0 >= y1 {
-        return TransformedLayer {
-            x0: 0,
-            y0: 0,
-            width: 0,
-            height: 0,
-            data: Vec::new(),
-        };
-    }
-
-    let roi_w = x1 - x0;
-    let roi_h = y1 - y0;
-    let mut data = vec![0u8; (roi_w as usize) * (roi_h as usize) * 4];
-
-    for ry in 0..roi_h {
-        let cy = (y0 + ry) as f32 + 0.5;
-        for rx in 0..roi_w {
-            let cx = (x0 + rx) as f32 + 0.5;
-            let (lx, ly) = inv.transform_pt(cx, cy);
-            if lx < 0.0 || lx >= sw || ly < 0.0 || ly >= sh {
-                continue;
-            }
-            let sampled = sample_bilinear_premul(&src, lx - 0.5, ly - 0.5);
-            if sampled[3] == 0 {
-                continue;
-            }
-            let edge_x = lx.min(sw - lx).min(1.0);
-            let edge_y = ly.min(sh - ly).min(1.0);
-            let edge_aa = edge_x.min(edge_y).clamp(0.0, 1.0);
-            let eff_a = ((sampled[3] as f32) * opacity * edge_aa)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            if eff_a == 0 {
-                continue;
-            }
-            let out_idx = ((ry * roi_w + rx) * 4) as usize;
-            data[out_idx] = sampled[0];
-            data[out_idx + 1] = sampled[1];
-            data[out_idx + 2] = sampled[2];
-            data[out_idx + 3] = eff_a;
-        }
-    }
-
-    TransformedLayer {
-        x0,
-        y0,
-        width: roi_w,
-        height: roi_h,
-        data,
-    }
-}
-
-fn sample_bilinear_premul(src: &RgbaBuffer, fx: f32, fy: f32) -> [u8; 4] {
-    let fx_c = fx.clamp(0.0, (src.width - 1) as f32);
-    let fy_c = fy.clamp(0.0, (src.height - 1) as f32);
-    let x0 = fx_c.floor() as u32;
-    let y0 = fy_c.floor() as u32;
-    let x1 = (x0 + 1).min(src.width - 1);
-    let y1 = (y0 + 1).min(src.height - 1);
-    let tx = fx_c - x0 as f32;
-    let ty = fy_c - y0 as f32;
-
-    let p00 = src.pixel(x0, y0);
-    let p10 = src.pixel(x1, y0);
-    let p01 = src.pixel(x0, y1);
-    let p11 = src.pixel(x1, y1);
-
-    let w00 = (1.0 - tx) * (1.0 - ty);
-    let w10 = tx * (1.0 - ty);
-    let w01 = (1.0 - tx) * ty;
-    let w11 = tx * ty;
-
-    let a00 = p00[3] as f32 / 255.0;
-    let a10 = p10[3] as f32 / 255.0;
-    let a01 = p01[3] as f32 / 255.0;
-    let a11 = p11[3] as f32 / 255.0;
-
-    let out_a = w00 * a00 + w10 * a10 + w01 * a01 + w11 * a11;
-    if out_a <= 1e-6 {
-        return [0, 0, 0, 0];
-    }
-    let mut out = [0u8; 4];
-    for c in 0..3 {
-        let premul = w00 * (p00[c] as f32) * a00
-            + w10 * (p10[c] as f32) * a10
-            + w01 * (p01[c] as f32) * a01
-            + w11 * (p11[c] as f32) * a11;
-        out[c] = (premul / out_a).round().clamp(0.0, 255.0) as u8;
-    }
-    out[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-    out
-}
-
-fn apply_mask_to_transformed(
-    layer: &mut TransformedLayer,
-    mask: &TransformedLayer,
-    mode: MaskMode,
-) {
-    if layer.width == 0 || layer.height == 0 {
-        return;
-    }
-    for ry in 0..layer.height {
-        let cy = layer.y0 + ry;
-        for rx in 0..layer.width {
-            let cx = layer.x0 + rx;
-            let idx = ((ry * layer.width + rx) * 4) as usize;
-            if layer.data[idx + 3] == 0 {
-                continue;
-            }
-            let m_px = if cx >= mask.x0
-                && cx < mask.x0 + mask.width
-                && cy >= mask.y0
-                && cy < mask.y0 + mask.height
-            {
-                let mx = cx - mask.x0;
-                let my = cy - mask.y0;
-                let m_idx = ((my * mask.width + mx) * 4) as usize;
-                [
-                    mask.data[m_idx],
-                    mask.data[m_idx + 1],
-                    mask.data[m_idx + 2],
-                    mask.data[m_idx + 3],
-                ]
-            } else {
-                [0, 0, 0, 0]
-            };
-
-            let ma = m_px[3] as f32 / 255.0;
-            let factor = match mode {
-                MaskMode::Alpha => ma,
-                MaskMode::InvertedAlpha => 1.0 - ma,
-                MaskMode::Luma => {
-                    let luma = (0.2126 * m_px[0] as f32
-                        + 0.7152 * m_px[1] as f32
-                        + 0.0722 * m_px[2] as f32)
-                        / 255.0;
-                    luma * ma
-                }
-            };
-            layer.data[idx + 3] =
-                ((layer.data[idx + 3] as f32) * factor).round().clamp(0.0, 255.0) as u8;
-        }
-    }
-}
-
-fn blend_transformed_normal_rgba(
-    dst: &mut [u8],
-    canvas_w: u32,
-    _canvas_h: u32,
-    src: &TransformedLayer,
-) {
-    if src.width == 0 || src.height == 0 {
-        return;
-    }
-    for ry in 0..src.height {
-        let cy = src.y0 + ry;
-        for rx in 0..src.width {
-            let cx = src.x0 + rx;
-            let s_idx = ((ry * src.width + rx) * 4) as usize;
-            let sa_u8 = src.data[s_idx + 3];
-            if sa_u8 == 0 {
-                continue;
-            }
-            let d_idx = ((cy * canvas_w + cx) * 4) as usize;
-            if sa_u8 == 255 {
-                dst[d_idx..d_idx + 4].copy_from_slice(&src.data[s_idx..s_idx + 4]);
-                continue;
-            }
-            let da_u8 = dst[d_idx + 3];
-            if da_u8 == 255 {
-                let sa = sa_u8 as u32;
-                let inv = 255 - sa;
-                dst[d_idx] = ((src.data[s_idx] as u32 * sa + dst[d_idx] as u32 * inv + 127) / 255) as u8;
-                dst[d_idx + 1] = ((src.data[s_idx + 1] as u32 * sa + dst[d_idx + 1] as u32 * inv + 127) / 255) as u8;
-                dst[d_idx + 2] = ((src.data[s_idx + 2] as u32 * sa + dst[d_idx + 2] as u32 * inv + 127) / 255) as u8;
-                continue;
-            }
-            let sa = sa_u8 as f32 / 255.0;
-            let da = dst[d_idx + 3] as f32 / 255.0;
-            let out_a = sa + da * (1.0 - sa);
-            if out_a > 0.0 {
-                let inv_sa = 1.0 - sa;
-                for c in 0..3 {
-                    let sc = src.data[s_idx + c] as f32 / 255.0;
-                    let dc = dst[d_idx + c] as f32 / 255.0;
-                    let out_c = (sc * sa + dc * da * inv_sa) / out_a;
-                    dst[d_idx + c] = (out_c * 255.0).round().clamp(0.0, 255.0) as u8;
-                }
-                dst[d_idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
-            }
-        }
-    }
-}
-
-fn blend_transformed_linear(
-    dst: &mut [[f32; 3]],
-    canvas_w: u32,
-    src: &TransformedLayer,
-    mode: BlendMode,
-    srgb_to_lin: &[f32; 256],
-) {
-    if src.width == 0 || src.height == 0 {
-        return;
-    }
-    for ry in 0..src.height {
-        let cy = src.y0 + ry;
-        for rx in 0..src.width {
-            let cx = src.x0 + rx;
-            let s_idx = ((ry * src.width + rx) * 4) as usize;
-            let sa_u8 = src.data[s_idx + 3];
-            if sa_u8 == 0 {
-                continue;
-            }
-            let sa = sa_u8 as f32 / 255.0;
-            let sr = srgb_to_lin[src.data[s_idx] as usize];
-            let sg = srgb_to_lin[src.data[s_idx + 1] as usize];
-            let sb = srgb_to_lin[src.data[s_idx + 2] as usize];
-            let d = &mut dst[(cy * canvas_w + cx) as usize];
-
-            match mode {
-                BlendMode::Normal => {
-                    d[0] = d[0] * (1.0 - sa) + sr * sa;
-                    d[1] = d[1] * (1.0 - sa) + sg * sa;
-                    d[2] = d[2] * (1.0 - sa) + sb * sa;
-                }
-                BlendMode::Multiply => {
-                    let br = d[0] * sr;
-                    let bg = d[1] * sg;
-                    let bb = d[2] * sb;
-                    d[0] = d[0] * (1.0 - sa) + br * sa;
-                    d[1] = d[1] * (1.0 - sa) + bg * sa;
-                    d[2] = d[2] * (1.0 - sa) + bb * sa;
-                }
-                BlendMode::Screen => {
-                    let br = 1.0 - (1.0 - d[0].min(1.0)) * (1.0 - sr);
-                    let bg = 1.0 - (1.0 - d[1].min(1.0)) * (1.0 - sg);
-                    let bb = 1.0 - (1.0 - d[2].min(1.0)) * (1.0 - sb);
-                    d[0] = d[0] * (1.0 - sa) + br.max(d[0]) * sa;
-                    d[1] = d[1] * (1.0 - sa) + bg.max(d[1]) * sa;
-                    d[2] = d[2] * (1.0 - sa) + bb.max(d[2]) * sa;
-                }
-                BlendMode::Overlay => {
-                    let ov = |dc: f32, sc: f32| -> f32 {
-                        let d_c = dc.clamp(0.0, 1.0);
-                        if d_c < 0.5 {
-                            2.0 * d_c * sc
-                        } else {
-                            1.0 - 2.0 * (1.0 - d_c) * (1.0 - sc)
-                        }
-                    };
-                    let br = ov(d[0], sr);
-                    let bg = ov(d[1], sg);
-                    let bb = ov(d[2], sb);
-                    d[0] = d[0] * (1.0 - sa) + br * sa;
-                    d[1] = d[1] * (1.0 - sa) + bg * sa;
-                    d[2] = d[2] * (1.0 - sa) + bb * sa;
-                }
-                BlendMode::Add => {
-                    d[0] += sr * sa;
-                    d[1] += sg * sa;
-                    d[2] += sb * sa;
-                }
-            }
-        }
-    }
-}
-
+#[cfg(test)]
 #[inline]
 fn unpack_rgbe_cpu(p: [u8; 4]) -> [f32; 3] {
     if p[3] == 0 && p[0] == 0 && p[1] == 0 && p[2] == 0 {
@@ -4476,6 +4812,7 @@ fn unpack_rgbe_cpu(p: [u8; 4]) -> [f32; 3] {
     ]
 }
 
+#[cfg(test)]
 #[inline]
 fn pack_rgbe_cpu(col: [f32; 3]) -> [u8; 4] {
     let r = col[0].max(0.0);
@@ -4985,6 +5322,83 @@ mod tests {
         assert_ne!(f10, f_tr, "Direct 3D-to-3D transition midpoint must differ");
         assert_eq!(engine.scene3d_gpu.mesh_cache.len(), 1);
         assert!(engine.scene3d_gpu.rt_cache.is_some());
+    }
+
+    #[test]
+    fn box_blur_sliding_window_matches_naive_reference() {
+        let w = 23u32;
+        let h = 17u32;
+        let rad = 4i32;
+        let mut data = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                data[i] = ((x * 11 + y * 7) % 256) as u8;
+                data[i + 1] = ((x * 5 + y * 13) % 256) as u8;
+                data[i + 2] = ((x * 17 + y * 3) % 256) as u8;
+                data[i + 3] = if (x + y) % 5 == 0 { 0 } else { 180 + ((x * 3) % 75) as u8 };
+            }
+        }
+        let mut fast = RgbaBuffer::from_raw(w, h, data.clone()).unwrap();
+        box_blur_rgba(&mut fast, rad);
+
+        // Naive O(W*H*R) reference
+        let mut temp = vec![0u8; data.len()];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let mut acc = [0.0f64; 4];
+                let mut cnt = 0.0f64;
+                for sx in (x - rad).max(0)..=(x + rad).min(w as i32 - 1) {
+                    let idx = ((y * w as i32 + sx) * 4) as usize;
+                    let a = data[idx + 3] as f64 / 255.0;
+                    acc[0] += data[idx] as f64 * a;
+                    acc[1] += data[idx + 1] as f64 * a;
+                    acc[2] += data[idx + 2] as f64 * a;
+                    acc[3] += data[idx + 3] as f64;
+                    cnt += 1.0;
+                }
+                let out_idx = ((y * w as i32 + x) * 4) as usize;
+                let avg_a = acc[3] / cnt;
+                if avg_a > 1e-3 {
+                    let inv_a = 255.0 / (avg_a * cnt);
+                    temp[out_idx] = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
+                    temp[out_idx + 1] = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
+                    temp[out_idx + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
+                    temp[out_idx + 3] = avg_a.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        let mut ref_out = vec![0u8; data.len()];
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let mut acc = [0.0f64; 4];
+                let mut cnt = 0.0f64;
+                for sy in (y - rad).max(0)..=(y + rad).min(h as i32 - 1) {
+                    let idx = ((sy * w as i32 + x) * 4) as usize;
+                    let a = temp[idx + 3] as f64 / 255.0;
+                    acc[0] += temp[idx] as f64 * a;
+                    acc[1] += temp[idx + 1] as f64 * a;
+                    acc[2] += temp[idx + 2] as f64 * a;
+                    acc[3] += temp[idx + 3] as f64;
+                    cnt += 1.0;
+                }
+                let out_idx = ((y * w as i32 + x) * 4) as usize;
+                let avg_a = acc[3] / cnt;
+                if avg_a > 1e-3 {
+                    let inv_a = 255.0 / (avg_a * cnt);
+                    ref_out[out_idx] = (acc[0] * inv_a).round().clamp(0.0, 255.0) as u8;
+                    ref_out[out_idx + 1] = (acc[1] * inv_a).round().clamp(0.0, 255.0) as u8;
+                    ref_out[out_idx + 2] = (acc[2] * inv_a).round().clamp(0.0, 255.0) as u8;
+                    ref_out[out_idx + 3] = avg_a.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        for (i, (&got, &want)) in fast.data.iter().zip(ref_out.iter()).enumerate() {
+            assert!(
+                (got as i32 - want as i32).abs() <= 1,
+                "blur mismatch at byte {i}: got {got}, want {want}"
+            );
+        }
     }
 
     #[test]
