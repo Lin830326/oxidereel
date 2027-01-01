@@ -5,6 +5,8 @@
 <p align="center">
   <a href="https://github.com/Lin830326/oxidereel/actions/workflows/ci.yml"><img src="https://github.com/Lin830326/oxidereel/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://crates.io/crates/oxidereel"><img src="https://img.shields.io/crates/v/oxidereel?color=0b7285" alt="Crates.io"></a>
+  <a href="https://www.npmjs.com/package/oxidereel"><img src="https://img.shields.io/npm/v/oxidereel?color=cb3837" alt="npm"></a>
+  <a href="https://pypi.org/project/oxidereel/"><img src="https://img.shields.io/pypi/v/oxidereel?color=3775a9" alt="PyPI"></a>
   <a href="https://github.com/Lin830326/oxidereel/releases/latest"><img src="https://img.shields.io/github/v/release/Lin830326/oxidereel?color=0b7285" alt="Latest Release"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="MIT License"></a>
   <a href="Cargo.toml"><img src="https://img.shields.io/badge/engine-Pure%20Rust%20%2B%20wgpu%2024-orange.svg" alt="Pure Rust + wgpu 24"></a>
