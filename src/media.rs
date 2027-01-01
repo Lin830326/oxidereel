@@ -1000,6 +1000,27 @@ impl MediaCache {
         }
     }
 
+    /// Close all active streaming video decoders, killing and reaping their FFmpeg children.
+    pub fn close_video_streams(&mut self) {
+        self.video_streams.clear();
+        self.video_stream_order.clear();
+    }
+
+    /// Retain only streaming video decoders whose paths appear in `active_paths`.
+    pub fn retain_video_streams(&mut self, active_paths: &[PathBuf]) {
+        if self.video_streams.is_empty() {
+            return;
+        }
+        let active_keys: Vec<PathBuf> = active_paths
+            .iter()
+            .map(|p| Self::canonical_key(p))
+            .collect();
+        self.video_streams
+            .retain(|p, _| active_keys.iter().any(|ap| ap == p));
+        self.video_stream_order
+            .retain(|p| self.video_streams.contains_key(p));
+    }
+
     /// Enable or disable sequential streaming mode (caps sequence/video frame cache to 1 slot
     /// so full-timeline renders stay under <300 MB RAM).
     pub fn set_streaming_mode(&mut self, enabled: bool) {

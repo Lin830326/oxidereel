@@ -1,7 +1,7 @@
 //! Stdio JSON-RPC 2.0 MCP server and shared batch/shard/merge helpers.
 
 use crate::audio::{self, LoudnessReport, TempFileGuard};
-use crate::engine::GpuEngine;
+use crate::engine::{GpuEngine, VideoEncoder};
 use crate::timeline::FilmSpec;
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
@@ -730,6 +730,11 @@ fn tool_definitions() -> Value {
                     "out_path": { "type": "string" },
                     "start_frame": { "type": "integer", "minimum": 0 },
                     "end_frame": { "type": "integer", "minimum": 1 },
+                    "encoder": {
+                        "type": "string",
+                        "enum": ["libx264", "h264_nvenc", "hevc_videotoolbox", "h264_vaapi", "auto"],
+                        "description": "Video encoder backend (default: libx264 for deterministic output)."
+                    },
                     "overrides": overrides_prop,
                     "fallback_adapter": fallback_prop
                 },
@@ -785,6 +790,11 @@ fn tool_definitions() -> Value {
                     "start_frame": { "type": "integer", "minimum": 0 },
                     "end_frame": { "type": "integer", "minimum": 1 },
                     "out_path": { "type": "string" },
+                    "encoder": {
+                        "type": "string",
+                        "enum": ["libx264", "h264_nvenc", "hevc_videotoolbox", "h264_vaapi", "auto"],
+                        "description": "Video encoder backend (default: libx264)."
+                    },
                     "overrides": overrides_prop,
                     "fallback_adapter": fallback_prop
                 },
@@ -876,6 +886,10 @@ fn handle_tool_call(
             let out_path = PathBuf::from(parse_str_req(args, "out_path")?);
             let start_opt = parse_u32_opt(args, "start_frame")?;
             let end_opt = parse_u32_opt(args, "end_frame")?;
+            let encoder = match args.get("encoder").and_then(|v| v.as_str()) {
+                Some(s) => VideoEncoder::parse(s)?,
+                None => VideoEncoder::Libx264,
+            };
             let spec = load_spec_with_overrides(args, &overrides)?;
 
             let eng = get_or_init_engine(engine_cache, spec.width, spec.height, fallback)?;
@@ -883,13 +897,14 @@ fn handle_tool_call(
             let (nf, sec) = if start_opt.is_some() || end_opt.is_some() {
                 let start = start_opt.unwrap_or(0);
                 let end = end_opt.unwrap_or_else(|| spec.total_frames());
-                eng.render_mp4_range(&spec, start, end, &out_path, true)?
+                eng.render_mp4_range_with_encoder(&spec, start, end, &out_path, true, encoder)?
             } else {
-                eng.render_mp4(&spec, &out_path)?
+                eng.render_mp4_with_encoder(&spec, &out_path, encoder)?
             };
             Ok(json!({
                 "ok": true,
                 "gpu": gpu,
+                "encoder": encoder.as_str(),
                 "frames": nf,
                 "elapsed_sec": sec,
                 "fps_achieved": nf as f64 / sec.max(0.001),
@@ -965,11 +980,15 @@ fn handle_tool_call(
             let start_frame = parse_u32_req(args, "start_frame")?;
             let end_frame = parse_u32_req(args, "end_frame")?;
             let out_path = PathBuf::from(parse_str_req(args, "out_path")?);
+            let encoder = match args.get("encoder").and_then(|v| v.as_str()) {
+                Some(s) => VideoEncoder::parse(s)?,
+                None => VideoEncoder::Libx264,
+            };
             let spec = load_spec_with_overrides(args, &overrides)?;
 
             let eng = get_or_init_engine(engine_cache, spec.width, spec.height, fallback)?;
             let gpu = eng.gpu_name().to_string();
-            let (nf, sec) = eng.render_mp4_range(&spec, start_frame, end_frame, &out_path, false)?;
+            let (nf, sec) = eng.render_mp4_range_with_encoder(&spec, start_frame, end_frame, &out_path, false, encoder)?;
             Ok(json!({
                 "ok": true,
                 "gpu": gpu,

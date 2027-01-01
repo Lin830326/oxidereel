@@ -848,6 +848,327 @@ fn cjk_fallback_candidates() -> &'static [&'static str] {
     ]
 }
 
+/// Pre-rasterized static code card window + full unclipped code strip for
+/// sub-millisecond scrolling without re-tokenizing or re-rasterizing glyphs per frame.
+pub struct PreRenderedCodeCard {
+    chrome: RgbaBuffer,
+    content_strip: RgbaBuffer,
+    title_bar_y: u32,
+    content_bottom_y: u32,
+    radius: f32,
+}
+
+impl PreRenderedCodeCard {
+    /// Pre-render the static window chrome and full code strip once for `width x height`.
+    /// Returns `None` if the full code strip would exceed the 16384 px height safety cap.
+    pub fn build(
+        spec: &CodeCardSpec<'_>,
+        width: u32,
+        height: u32,
+        fonts: &MonospaceFontSet,
+    ) -> Result<Option<Self>, String> {
+        if width == 0 || height == 0 {
+            return Ok(None);
+        }
+
+        let theme = CodeTheme::from_name(spec.theme);
+        let primary = fonts.primary();
+        let needs_non_ascii = !spec.code.is_ascii()
+            || spec.title.map(|t| !t.is_ascii()).unwrap_or(false)
+            || spec.badges.iter().any(|b| !b.text.is_ascii());
+        let fallbacks = fonts.fallbacks(needs_non_ascii);
+
+        let font_size = spec.font_size.max(8.0);
+        let scale = PxScale::from(font_size);
+        let scaled_primary = primary.as_scaled(scale);
+        let cell_w = scaled_primary
+            .h_advance(primary.glyph_id('M'))
+            .max(font_size * 0.55);
+        let line_h = (font_size * 1.45).round().max(12.0);
+        let ascent = scaled_primary.ascent();
+
+        let radius = spec
+            .border_radius
+            .max(0.0)
+            .min((width.min(height) as f32) * 0.5);
+        let pad = spec.padding.max(8.0);
+        let title_bar_h = if spec.title.is_some() {
+            (font_size * 1.9).round().max(34.0)
+        } else {
+            0.0
+        };
+
+        let tokenized_lines = tokenize_lines(spec.code, spec.language);
+        let total_lines = tokenized_lines.len() as u32;
+        let strip_h_f = pad + (total_lines as f32) * line_h + pad;
+        let strip_h = strip_h_f.ceil().max(1.0) as u32;
+        if strip_h > 16_384 || (width as u64) * (strip_h as u64) * 4 > 64 * 1024 * 1024 {
+            return Ok(None);
+        }
+
+        // 1. Render static chrome (rounded background + border + title bar + dots + title)
+        let mut chrome = RgbaBuffer::new(width, height);
+        draw_window_chrome(&mut chrome, &theme, radius, title_bar_h);
+        if let Some(title) = spec.title {
+            let cy = title_bar_h * 0.5;
+            let dot_r = (title_bar_h * 0.16).clamp(4.0, 8.0);
+            let dot_x0 = pad.max(18.0) + dot_r;
+            let dot_gap = dot_r * 3.1;
+            draw_aa_circle(&mut chrome, dot_x0, cy, dot_r, [255, 95, 86], radius);
+            draw_aa_circle(&mut chrome, dot_x0 + dot_gap, cy, dot_r, [255, 189, 46], radius);
+            draw_aa_circle(
+                &mut chrome,
+                dot_x0 + dot_gap * 2.0,
+                cy,
+                dot_r,
+                [39, 201, 63],
+                radius,
+            );
+            let title_scale = PxScale::from((font_size * 0.85).max(11.0));
+            let title_w = measure_text_mono(title, &primary, &fallbacks, title_scale, cell_w * 0.85);
+            let title_x = ((width as f32 - title_w) * 0.5).max(dot_x0 + dot_gap * 2.0 + dot_r + 12.0);
+            let title_baseline = cy + primary.as_scaled(title_scale).ascent() * 0.36;
+            draw_text_run(
+                &mut chrome,
+                title,
+                title_x,
+                title_baseline,
+                title_scale,
+                cell_w * 0.85,
+                theme.title_fg,
+                1.0,
+                &primary,
+                &fallbacks,
+                0.0,
+                title_bar_h,
+                width as f32,
+                radius,
+            );
+        }
+
+        // 2. Render full unclipped code strip once on solid theme.bg
+        let mut content_strip = RgbaBuffer::new(width, strip_h);
+        for px in content_strip.data.as_chunks_mut::<4>().0 {
+            px[0] = theme.bg[0];
+            px[1] = theme.bg[1];
+            px[2] = theme.bg[2];
+            px[3] = 255;
+        }
+
+        let max_line_num = spec.start_line.saturating_add(total_lines.saturating_sub(1));
+        let digits = max_line_num.to_string().len().max(2);
+        let gutter_w = if spec.line_numbers {
+            digits as f32 * cell_w + pad * 0.85
+        } else {
+            0.0
+        };
+        let code_x0 = pad + gutter_w;
+        let has_focus = !spec.focus_lines.is_empty();
+        let dim_alpha = spec.dim_opacity.clamp(0.0, 1.0);
+
+        for (idx, line_tokens) in tokenized_lines.iter().enumerate() {
+            let line_num = spec.start_line + idx as u32;
+            let row_y = pad + (idx as f32) * line_h;
+            let focused = !has_focus || spec.focus_lines.iter().any(|r| r.contains(line_num));
+            let line_opacity = if focused { 1.0 } else { dim_alpha };
+
+            if has_focus && focused {
+                draw_clipped_rect(
+                    &mut content_strip,
+                    0.0,
+                    row_y,
+                    width as f32,
+                    row_y + line_h,
+                    theme.focus_bg,
+                    0.0,
+                    strip_h as f32,
+                    0.0,
+                );
+                draw_clipped_rect(
+                    &mut content_strip,
+                    0.0,
+                    row_y,
+                    4.0,
+                    row_y + line_h,
+                    [
+                        theme.focus_accent[0],
+                        theme.focus_accent[1],
+                        theme.focus_accent[2],
+                        255,
+                    ],
+                    0.0,
+                    strip_h as f32,
+                    0.0,
+                );
+            }
+
+            let baseline_y = row_y + (line_h - font_size) * 0.5 + ascent * 0.88;
+            if spec.line_numbers {
+                let num_str = format!("{:>width$}", line_num, width = digits);
+                draw_text_run(
+                    &mut content_strip,
+                    &num_str,
+                    pad,
+                    baseline_y,
+                    scale,
+                    cell_w,
+                    theme.line_num_fg,
+                    line_opacity,
+                    &primary,
+                    &fallbacks,
+                    0.0,
+                    strip_h as f32,
+                    width as f32,
+                    0.0,
+                );
+            }
+
+            let mut cursor_x = code_x0;
+            for tok in line_tokens {
+                let color = theme.token_color(tok.kind);
+                cursor_x = draw_text_run(
+                    &mut content_strip,
+                    &tok.text,
+                    cursor_x,
+                    baseline_y,
+                    scale,
+                    cell_w,
+                    color,
+                    line_opacity,
+                    &primary,
+                    &fallbacks,
+                    0.0,
+                    strip_h as f32,
+                    width as f32 - pad,
+                    0.0,
+                );
+            }
+
+            let line_badges: Vec<&CodeBadge> =
+                spec.badges.iter().filter(|b| b.line == line_num).collect();
+            if !line_badges.is_empty() {
+                let badge_scale = PxScale::from((font_size * 0.72).max(10.0));
+                let badge_cell_w = cell_w * 0.72;
+                let pill_h = (line_h * 0.78).max(16.0);
+                let pill_y0 = row_y + (line_h - pill_h) * 0.5;
+                let pill_r = pill_h * 0.5;
+                let pill_pad_x = (font_size * 0.55).max(8.0);
+                let mut next_x = (cursor_x + 18.0).max(code_x0 + 18.0);
+                for badge in line_badges {
+                    let text_w = measure_text_mono(
+                        &badge.text,
+                        &primary,
+                        &fallbacks,
+                        badge_scale,
+                        badge_cell_w,
+                    );
+                    let pill_w = text_w + pill_pad_x * 2.0;
+                    if next_x + pill_w > width as f32 - pad {
+                        next_x = (width as f32 - pad - pill_w).max(code_x0);
+                    }
+                    let bg_rgb = badge.color.unwrap_or(theme.default_badge_bg);
+                    draw_aa_rounded_pill(
+                        &mut content_strip,
+                        next_x,
+                        pill_y0,
+                        pill_w,
+                        pill_h,
+                        pill_r,
+                        [bg_rgb[0], bg_rgb[1], bg_rgb[2], 240],
+                        0.0,
+                        strip_h as f32,
+                        0.0,
+                    );
+                    let lum = 0.2126 * bg_rgb[0] as f32
+                        + 0.7152 * bg_rgb[1] as f32
+                        + 0.0722 * bg_rgb[2] as f32;
+                    let fg_rgb = if lum > 140.0 {
+                        [18, 20, 28]
+                    } else {
+                        [248, 250, 252]
+                    };
+                    let badge_ascent = primary.as_scaled(badge_scale).ascent();
+                    let badge_baseline = pill_y0 + pill_h * 0.5 + badge_ascent * 0.36;
+                    draw_text_run(
+                        &mut content_strip,
+                        &badge.text,
+                        next_x + pill_pad_x,
+                        badge_baseline,
+                        badge_scale,
+                        badge_cell_w,
+                        fg_rgb,
+                        1.0,
+                        &primary,
+                        &fallbacks,
+                        0.0,
+                        strip_h as f32,
+                        width as f32 - pad * 0.5,
+                        0.0,
+                    );
+                    next_x += pill_w + 8.0;
+                }
+            }
+        }
+
+        let title_bar_y = (title_bar_h.ceil() as u32).min(height);
+        let content_bottom_y = ((height as f32 - pad * 0.5).floor().max(title_bar_y as f32) as u32)
+            .min(height);
+
+        Ok(Some(Self {
+            chrome,
+            content_strip,
+            title_bar_y,
+            content_bottom_y,
+            radius,
+        }))
+    }
+
+    /// Composite the scrolled viewport into a card buffer via fast row-wise memcpy (~0.15 ms).
+    pub fn compose_at_scroll(&self, scroll_y: f32) -> RgbaBuffer {
+        let mut out = self.chrome.clone();
+        let w = out.width as usize;
+        let h = out.height as usize;
+        if w <= 2 || h == 0 {
+            return out;
+        }
+        let strip_h = self.content_strip.height as i32;
+        let scroll_px = scroll_y.round() as i32;
+        let r_ceil = (self.radius.ceil() as usize).min(h / 2).min(w / 2);
+        let safe_bottom = h.saturating_sub(r_ceil + 2);
+        let y_start = (self.title_bar_y as usize).max(1);
+        let y_end = (self.content_bottom_y as usize).min(h.saturating_sub(1));
+        let row_bytes = w * 4;
+
+        for y in y_start..y_end {
+            let sy = (y as i32 - self.title_bar_y as i32) + scroll_px;
+            if sy < 0 || sy >= strip_h {
+                continue;
+            }
+            let src_row = (sy as usize) * row_bytes;
+            let dst_row = y * row_bytes;
+            if y < safe_bottom && y >= r_ceil + 2 {
+                // Fast interior row copy preserving 1px left/right border
+                out.data[dst_row + 4..dst_row + row_bytes - 4]
+                    .copy_from_slice(&self.content_strip.data[src_row + 4..src_row + row_bytes - 4]);
+            } else {
+                // Corner row: preserve chrome's precomputed rounded-rect alpha & border
+                for x in 1..(w - 1) {
+                    let di = dst_row + x * 4;
+                    let ca = out.data[di + 3];
+                    if ca == 0 {
+                        continue;
+                    }
+                    let si = src_row + x * 4;
+                    out.data[di] = self.content_strip.data[si];
+                    out.data[di + 1] = self.content_strip.data[si + 1];
+                    out.data[di + 2] = self.content_strip.data[si + 2];
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Render a syntax-highlighted monospace code card into a straight RGBA buffer.
 pub fn render_code_card(
     spec: &CodeCardSpec<'_>,

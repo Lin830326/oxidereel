@@ -502,15 +502,35 @@ pub fn write_wav_f32_or_i16(path: &Path, samples: &[f32], sample_rate: u32) -> R
 /// Return true when `FilmSpec` requires multi-track mixing or loudness normalization
 /// rather than the direct single-file `ffmpeg` muxing fast path.
 pub fn needs_audio_mix(spec: &FilmSpec) -> bool {
-    !spec.audio_tracks.is_empty()
-        || (spec.audio.is_some()
-            && (spec.target_lufs.is_some() || spec.target_true_peak.is_some()))
+    if spec.target_lufs.is_some() || spec.target_true_peak.is_some() {
+        return !spec.audio_tracks.is_empty() || spec.audio.is_some();
+    }
+    if spec.audio_tracks.is_empty() {
+        return false;
+    }
+    if spec.audio_tracks.len() == 1 {
+        let t = &spec.audio_tracks[0];
+        let unmodified = t.start.abs() < 1e-4
+            && t.trim_start.abs() < 1e-4
+            && t.trim_end.is_none()
+            && (t.volume - 1.0).abs() < 1e-4
+            && t.fade_in <= 0.0
+            && t.fade_out <= 0.0
+            && t.duck_under.is_none();
+        return !unmodified;
+    }
+    true
 }
 
-/// Rendered timeline-aligned track buffer before sidechain ducking and master sum.
-struct RenderedTrack {
-    spec: AudioTrackSpec,
-    buffer: Vec<f32>,
+/// Return the single unmodified audio path when direct FFmpeg passthrough can bypass decoding/mixing.
+pub fn direct_audio_path(spec: &FilmSpec) -> Option<PathBuf> {
+    if needs_audio_mix(spec) {
+        return None;
+    }
+    if spec.audio_tracks.len() == 1 {
+        return Some(spec.resolve_path(&spec.audio_tracks[0].path));
+    }
+    spec.audio.as_ref().map(|rel| spec.resolve_path(rel))
 }
 
 /// Render all audio tracks in `spec` into a master 48 kHz stereo `f32` buffer,
@@ -539,7 +559,18 @@ pub fn render_film_audio(
     }
 
     let total_samples = total_frames * CHANNELS;
-    let mut rendered_tracks = Vec::with_capacity(tracks.len());
+    // Identify track IDs actually referenced as sidechain triggers so non-sidechain
+    // tracks accumulate directly into `master` without holding extra full-length buffers.
+    let mut trigger_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for t in &tracks {
+        if let Some(ref trig) = t.duck_under {
+            trigger_ids.insert(trig.clone());
+        }
+    }
+
+    let mut master = vec![0.0f32; total_samples];
+    let mut trigger_buffers: HashMap<String, Vec<f32>> = HashMap::new();
+    let mut ducked_tracks: Vec<(AudioTrackSpec, Vec<f32>)> = Vec::new();
 
     for track in tracks {
         let resolved = spec.resolve_path(&track.path);
@@ -554,7 +585,30 @@ pub fn render_film_audio(
             .unwrap_or(src_frames)
             .min(src_frames);
 
-        let mut track_buf = vec![0.0f32; total_samples];
+        let is_trigger = track
+            .id
+            .as_ref()
+            .is_some_and(|id| trigger_ids.contains(id));
+        let is_ducked = track
+            .duck_under
+            .as_ref()
+            .is_some_and(|trig| trigger_ids.contains(trig));
+
+        let mut target_buf = if is_ducked {
+            Some(vec![0.0f32; total_samples])
+        } else {
+            None
+        };
+        let mut trig_buf_opt = if is_trigger {
+            Some(
+                trigger_buffers
+                    .remove(track.id.as_ref().unwrap())
+                    .unwrap_or_else(|| vec![0.0f32; total_samples]),
+            )
+        } else {
+            None
+        };
+
         if trim_start_frame < trim_end_frame {
             let clip_frames = trim_end_frame - trim_start_frame;
             let fade_in_frames =
@@ -588,49 +642,54 @@ pub fn render_film_audio(
                 let gain = track.volume * env;
                 let src_idx = (trim_start_frame + i) * CHANNELS;
                 let dst_idx = dst_frame * CHANNELS;
-                track_buf[dst_idx] = decoded[src_idx] * gain;
-                track_buf[dst_idx + 1] = decoded[src_idx + 1] * gain;
-            }
-        }
+                let sl = decoded[src_idx] * gain;
+                let sr = decoded[src_idx + 1] * gain;
 
-        rendered_tracks.push(RenderedTrack {
-            spec: track,
-            buffer: track_buf,
-        });
-    }
-
-    // Index trigger tracks by `id` for sidechain ducking.
-    let mut id_groups: HashMap<String, Vec<usize>> = HashMap::new();
-    for (idx, rt) in rendered_tracks.iter().enumerate() {
-        if let Some(ref id) = rt.spec.id {
-            id_groups.entry(id.clone()).or_default().push(idx);
-        }
-    }
-
-    let mut master = vec![0.0f32; total_samples];
-    for (idx, rt) in rendered_tracks.iter().enumerate() {
-        if let Some(ref trigger_id) = rt.spec.duck_under {
-            if let Some(trigger_indices) = id_groups.get(trigger_id) {
-                let duck_gains = compute_sidechain_duck_gains(
-                    &rendered_tracks,
-                    trigger_indices,
-                    idx,
-                    total_frames,
-                    &rt.spec,
-                );
-                for (f, &g) in duck_gains.iter().enumerate().take(total_frames) {
-                    let base = f * CHANNELS;
-                    master[base] += rt.buffer[base] * g;
-                    master[base + 1] += rt.buffer[base + 1] * g;
+                if let Some(ref mut tb) = trig_buf_opt {
+                    tb[dst_idx] += sl;
+                    tb[dst_idx + 1] += sr;
                 }
-                continue;
+                if let Some(ref mut db) = target_buf {
+                    db[dst_idx] = sl;
+                    db[dst_idx + 1] = sr;
+                } else {
+                    master[dst_idx] += sl;
+                    master[dst_idx + 1] += sr;
+                }
             }
         }
+        drop(decoded);
 
-        for i in 0..total_samples {
-            master[i] += rt.buffer[i];
+        if let Some(tb) = trig_buf_opt {
+            trigger_buffers.insert(track.id.clone().unwrap(), tb);
+        }
+        if let Some(db) = target_buf {
+            ducked_tracks.push((track, db));
         }
     }
+
+    // Apply O(1)-memory sliding-window sidechain ducking for ducked tracks into `master`.
+    for (ducked_spec, ducked_buf) in ducked_tracks {
+        if let Some(ref trigger_id) = ducked_spec.duck_under {
+            if let Some(trigger_buf) = trigger_buffers.get(trigger_id) {
+                // Exclude self-triggering when a track sets duck_under == id.
+                if ducked_spec.id.as_deref() != Some(trigger_id.as_str()) {
+                    apply_sidechain_duck_into_master(
+                        &mut master,
+                        &ducked_buf,
+                        trigger_buf,
+                        total_frames,
+                        &ducked_spec,
+                    );
+                    continue;
+                }
+            }
+        }
+        for i in 0..total_samples {
+            master[i] += ducked_buf[i];
+        }
+    }
+    drop(trigger_buffers);
 
     if spec.target_lufs.is_some() || spec.target_true_peak.is_some() {
         let target_lufs = spec.target_lufs.unwrap_or(-14.0);
@@ -656,56 +715,56 @@ pub fn write_temp_mix_wav(
     Ok(Some((guard, report)))
 }
 
-/// Compute per-frame sidechain gain reduction when any trigger track exceeds -40 dBFS.
-fn compute_sidechain_duck_gains(
-    tracks: &[RenderedTrack],
-    trigger_indices: &[usize],
-    self_idx: usize,
+/// Apply O(1)-memory sliding-window sidechain gain reduction directly into `master`.
+fn apply_sidechain_duck_into_master(
+    master: &mut [f32],
+    ducked_buf: &[f32],
+    trigger_buf: &[f32],
     total_frames: usize,
     ducked_spec: &AudioTrackSpec,
-) -> Vec<f32> {
+) {
+    if total_frames == 0 {
+        return;
+    }
     // 20 ms centered RMS window at 48 kHz = 960 frames.
     let win_frames = ((0.020 * SAMPLE_RATE as f64).round() as usize).max(1);
     let half_win = win_frames / 2;
-
-    let mut prefix_sq = Vec::with_capacity(total_frames + 1);
-    prefix_sq.push(0.0f64);
-    let mut acc = 0.0f64;
-
-    for f in 0..total_frames {
-        let mut l_sum = 0.0f64;
-        let mut r_sum = 0.0f64;
-        let base = f * CHANNELS;
-        for &ti in trigger_indices {
-            if ti == self_idx {
-                continue;
-            }
-            l_sum += tracks[ti].buffer[base] as f64;
-            r_sum += tracks[ti].buffer[base + 1] as f64;
-        }
-        let sq = 0.5 * (l_sum * l_sum + r_sum * r_sum);
-        acc += sq;
-        prefix_sq.push(acc);
-    }
-
-    // -40 dBFS threshold = 10^(-40/20) = 0.01 linear RMS (0.0001 mean-square).
     let threshold_sq = 0.01f64 * 0.01f64;
     let duck_gain = 10.0_f64.powf((ducked_spec.duck_db as f64) / 20.0);
+    let attack_coeff =
+        (-3.0 / (ducked_spec.duck_attack.max(1e-4) as f64 * SAMPLE_RATE as f64)).exp();
+    let release_coeff =
+        (-3.0 / (ducked_spec.duck_release.max(1e-4) as f64 * SAMPLE_RATE as f64)).exp();
 
-    // Time constant scaled by 3.0 so attack/release reaches ~95% in the specified seconds.
-    let attack_coeff = (-3.0 / (ducked_spec.duck_attack.max(1e-4) as f64 * SAMPLE_RATE as f64))
-        .exp();
-    let release_coeff = (-3.0 / (ducked_spec.duck_release.max(1e-4) as f64 * SAMPLE_RATE as f64))
-        .exp();
+    let frame_sq = |f: usize| -> f64 {
+        let base = f * CHANNELS;
+        let l = trigger_buf[base] as f64;
+        let r = trigger_buf[base + 1] as f64;
+        0.5 * (l * l + r * r)
+    };
 
-    let mut gains = Vec::with_capacity(total_frames);
+    let init_hi = (half_win + 1).min(total_frames);
+    let mut win_sum = 0.0f64;
+    for f in 0..init_hi {
+        win_sum += frame_sq(f);
+    }
+    let mut lo = 0usize;
+    let mut hi = init_hi;
     let mut env = 1.0f64;
 
     for f in 0..total_frames {
-        let lo = f.saturating_sub(half_win);
-        let hi = (f + half_win + 1).min(total_frames);
+        let want_lo = f.saturating_sub(half_win);
+        let want_hi = (f + half_win + 1).min(total_frames);
+        while hi < want_hi {
+            win_sum += frame_sq(hi);
+            hi += 1;
+        }
+        while lo < want_lo {
+            win_sum -= frame_sq(lo);
+            lo += 1;
+        }
         let count = (hi - lo).max(1) as f64;
-        let mean_sq = (prefix_sq[hi] - prefix_sq[lo]) / count;
+        let mean_sq = (win_sum / count).max(0.0);
 
         let target = if mean_sq > threshold_sq {
             duck_gain
@@ -718,10 +777,11 @@ fn compute_sidechain_duck_gains(
             release_coeff
         };
         env = coeff * env + (1.0 - coeff) * target;
-        gains.push(env as f32);
+        let g = env as f32;
+        let base = f * CHANNELS;
+        master[base] += ducked_buf[base] * g;
+        master[base + 1] += ducked_buf[base + 1] * g;
     }
-
-    gains
 }
 
 /// Apply transparent soft-knee saturation above 0.98 and hard-clamp to `[-1.0, 1.0]`.
@@ -860,12 +920,17 @@ pub fn measure_loudness(samples: &[f32], sample_rate: u32) -> LoudnessReport {
     let (mut l_s1, mut l_s2) = k_weighting_stages(sr);
     let (mut r_s1, mut r_s2) = k_weighting_stages(sr);
 
-    let mut prefix_sq_l = Vec::with_capacity(frames + 1);
-    let mut prefix_sq_r = Vec::with_capacity(frames + 1);
-    prefix_sq_l.push(0.0f64);
-    prefix_sq_r.push(0.0f64);
+    // Store cumulative K-weighted energy at 100 ms step boundaries only (~4,800x less RAM
+    // than per-sample prefix arrays while remaining exact for 400 ms & 3.0 s BS.1770-4 blocks).
+    let step_len = ((0.1 * sr as f64).round() as usize).max(1);
+    let n_steps = frames / step_len;
+    let mut step_sq_l = Vec::with_capacity(n_steps + 1);
+    let mut step_sq_r = Vec::with_capacity(n_steps + 1);
+    step_sq_l.push(0.0f64);
+    step_sq_r.push(0.0f64);
     let mut acc_l = 0.0f64;
     let mut acc_r = 0.0f64;
+    let mut next_mark = step_len;
 
     for f in 0..frames {
         let idx = f * CHANNELS;
@@ -875,12 +940,16 @@ pub fn measure_loudness(samples: &[f32], sample_rate: u32) -> LoudnessReport {
         let yr = r_s2.process(r_s1.process(if xr.is_finite() { xr } else { 0.0 }));
         acc_l += yl * yl;
         acc_r += yr * yr;
-        prefix_sq_l.push(acc_l);
-        prefix_sq_r.push(acc_r);
+        if f + 1 == next_mark {
+            step_sq_l.push(acc_l);
+            step_sq_r.push(acc_r);
+            next_mark += step_len;
+        }
     }
 
-    let integrated_lufs = compute_gated_integrated_lufs(&prefix_sq_l, &prefix_sq_r, frames, sr);
-    let lra_lu = compute_lra_lu(&prefix_sq_l, &prefix_sq_r, frames, sr);
+    let integrated_lufs =
+        compute_gated_integrated_lufs(&step_sq_l, &step_sq_r, acc_l, acc_r, frames, step_len);
+    let lra_lu = compute_lra_lu(&step_sq_l, &step_sq_r, step_len);
     let true_peak_dbtp = compute_true_peak_dbtp(samples, frames);
 
     LoudnessReport {
@@ -892,31 +961,28 @@ pub fn measure_loudness(samples: &[f32], sample_rate: u32) -> LoudnessReport {
     }
 }
 
-/// Compute BS.1770-4 two-stage gated integrated loudness from K-weighted channel squared prefix sums.
+/// Compute BS.1770-4 two-stage gated integrated loudness from 100 ms-stepped K-weighted energy.
 fn compute_gated_integrated_lufs(
-    prefix_sq_l: &[f64],
-    prefix_sq_r: &[f64],
+    step_sq_l: &[f64],
+    step_sq_r: &[f64],
+    total_sq_l: f64,
+    total_sq_r: f64,
     frames: usize,
-    sample_rate: u32,
+    step_len: usize,
 ) -> f32 {
-    let block_len = ((0.4 * sample_rate as f64).round() as usize).max(1);
-    let step_len = ((0.1 * sample_rate as f64).round() as usize).max(1);
+    const BLOCK_STEPS: usize = 4; // 4 * 0.1s = 400 ms BS.1770-4 momentary block
+    let block_len = BLOCK_STEPS * step_len;
 
     let mut block_powers = Vec::new();
-    if frames < block_len {
-        let n = frames as f64;
-        let z_l = prefix_sq_l[frames] / n;
-        let z_r = prefix_sq_r[frames] / n;
-        block_powers.push(z_l + z_r);
+    if step_sq_l.len() <= BLOCK_STEPS {
+        let n = frames.max(1) as f64;
+        block_powers.push(total_sq_l / n + total_sq_r / n);
     } else {
-        let mut start = 0usize;
-        while start + block_len <= frames {
-            let end = start + block_len;
-            let n = block_len as f64;
-            let z_l = (prefix_sq_l[end] - prefix_sq_l[start]) / n;
-            let z_r = (prefix_sq_r[end] - prefix_sq_r[start]) / n;
+        let n = block_len as f64;
+        for s in 0..=(step_sq_l.len() - 1 - BLOCK_STEPS) {
+            let z_l = (step_sq_l[s + BLOCK_STEPS] - step_sq_l[s]) / n;
+            let z_r = (step_sq_r[s + BLOCK_STEPS] - step_sq_r[s]) / n;
             block_powers.push(z_l + z_r);
-            start += step_len;
         }
     }
 
@@ -953,31 +1019,22 @@ fn compute_gated_integrated_lufs(
 }
 
 /// Compute EBU R128 / Tech 3342 Loudness Range (10th to 95th percentile over 3s sliding blocks).
-fn compute_lra_lu(
-    prefix_sq_l: &[f64],
-    prefix_sq_r: &[f64],
-    frames: usize,
-    sample_rate: u32,
-) -> f32 {
-    let block_len = ((3.0 * sample_rate as f64).round() as usize).max(1);
-    let step_len = ((0.1 * sample_rate as f64).round() as usize).max(1);
-    if frames < block_len {
+fn compute_lra_lu(step_sq_l: &[f64], step_sq_r: &[f64], step_len: usize) -> f32 {
+    const BLOCK_STEPS: usize = 30; // 30 * 0.1s = 3.0 s short-term block
+    if step_sq_l.len() <= BLOCK_STEPS {
         return 0.0;
     }
 
+    let block_len = (BLOCK_STEPS * step_len) as f64;
     let abs_power_thresh = 10.0_f64.powf((-70.0 + 0.691) / 10.0);
     let mut abs_powers = Vec::new();
-    let mut start = 0usize;
-    while start + block_len <= frames {
-        let end = start + block_len;
-        let n = block_len as f64;
-        let z_l = (prefix_sq_l[end] - prefix_sq_l[start]) / n;
-        let z_r = (prefix_sq_r[end] - prefix_sq_r[start]) / n;
+    for s in 0..=(step_sq_l.len() - 1 - BLOCK_STEPS) {
+        let z_l = (step_sq_l[s + BLOCK_STEPS] - step_sq_l[s]) / block_len;
+        let z_r = (step_sq_r[s + BLOCK_STEPS] - step_sq_r[s]) / block_len;
         let p = z_l + z_r;
         if p > abs_power_thresh {
             abs_powers.push(p);
         }
-        start += step_len;
     }
 
     if abs_powers.len() < 2 {

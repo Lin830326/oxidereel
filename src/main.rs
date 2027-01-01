@@ -1,5 +1,5 @@
 use oxidereel::{
-    engine::GpuEngine,
+    engine::{GpuEngine, VideoEncoder},
     mcp,
     preview::{self, PreviewServerConfig},
     timeline::FilmSpec,
@@ -370,6 +370,7 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     let mut out_path = PathBuf::from("output.mp4");
     let mut start_frame: Option<u32> = None;
     let mut end_frame: Option<u32> = None;
+    let mut encoder = VideoEncoder::Libx264;
     let mut overrides = Vec::new();
     let mut fallback_adapter = false;
 
@@ -389,6 +390,11 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             "--end-frame" => {
                 let val = next_flag_value(args, i, "--end-frame")?;
                 end_frame = Some(parse_u32_flag(val, "--end-frame")?);
+                i += 2;
+            }
+            "--encoder" => {
+                let val = next_flag_value(args, i, "--encoder")?;
+                encoder = VideoEncoder::parse(val)?;
                 i += 2;
             }
             "--set" => {
@@ -412,21 +418,22 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
 
     let mut eng = GpuEngine::new_with_options(spec.width, spec.height, fallback_adapter)?;
     println!(
-        "[OxideReel] GPU: {} | Rendering '{}' ({}x{} @ {}fps, {} frames)...",
+        "[OxideReel] GPU: {} | Rendering '{}' ({}x{} @ {}fps, {} frames, encoder={})...",
         eng.gpu_name(),
         spec.title,
         spec.width,
         spec.height,
         spec.fps,
-        spec.total_frames()
+        spec.total_frames(),
+        encoder.as_str()
     );
 
     let (nf, sec) = if start_frame.is_some() || end_frame.is_some() {
         let start = start_frame.unwrap_or(0);
         let end = end_frame.unwrap_or_else(|| spec.total_frames());
-        eng.render_mp4_range(&spec, start, end, &out_path, true)?
+        eng.render_mp4_range_with_encoder(&spec, start, end, &out_path, true, encoder)?
     } else {
-        eng.render_mp4(&spec, &out_path)?
+        eng.render_mp4_with_encoder(&spec, &out_path, encoder)?
     };
     println!(
         "[DONE] Streamed {} frames to {} in {:.2}s ({:.1} fps, zero intermediate PNGs)",
@@ -449,6 +456,7 @@ fn cmd_shard(args: &[String]) -> Result<(), String> {
     let mut start_frame: Option<u32> = None;
     let mut end_frame: Option<u32> = None;
     let mut out_path = PathBuf::from("shard.mp4");
+    let mut encoder = VideoEncoder::Libx264;
     let mut overrides = Vec::new();
     let mut fallback_adapter = false;
 
@@ -468,6 +476,11 @@ fn cmd_shard(args: &[String]) -> Result<(), String> {
             "-o" | "--out" => {
                 let val = next_flag_value(args, i, &args[i])?;
                 out_path = PathBuf::from(val);
+                i += 2;
+            }
+            "--encoder" => {
+                let val = next_flag_value(args, i, "--encoder")?;
+                encoder = VideoEncoder::parse(val)?;
                 i += 2;
             }
             "--set" => {
@@ -500,7 +513,7 @@ fn cmd_shard(args: &[String]) -> Result<(), String> {
 
     ensure_parent_dir(&out_path)?;
     let mut eng = GpuEngine::new_with_options(spec.width, spec.height, fallback_adapter)?;
-    let (nf, sec) = eng.render_mp4_range(&spec, start, end, &out_path, false)?;
+    let (nf, sec) = eng.render_mp4_range_with_encoder(&spec, start, end, &out_path, false, encoder)?;
     println!(
         "[DONE] Shard [{}..{}) streamed {} frames to {} in {:.2}s",
         start,

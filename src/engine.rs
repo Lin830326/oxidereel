@@ -2,7 +2,7 @@
 //! hybrid 3D mesh + sparse SDF renderer, and streaming FFmpeg video encoder.
 
 use crate::audio::{self, TempWavGuard};
-use crate::code_card::{self, CodeCardSpec, MonospaceFontSet};
+use crate::code_card::{self, CodeCardSpec, MonospaceFontSet, PreRenderedCodeCard};
 use crate::gltf_scene::{self, Mat4, Vertex3D};
 use crate::media::{self, MediaCache, RgbaBuffer};
 use crate::subtitle::{self, SubtitleCue, SubtitleFormat};
@@ -21,9 +21,100 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
+
+/// Video encoder backend for FFmpeg MP4 streaming (`libx264` is the deterministic default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoEncoder {
+    #[default]
+    Libx264,
+    H264Nvenc,
+    HevcVideotoolbox,
+    H264Vaapi,
+    Auto,
+}
+
+impl VideoEncoder {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "libx264" | "x264" | "software" | "cpu" => Ok(Self::Libx264),
+            "h264_nvenc" | "nvenc" => Ok(Self::H264Nvenc),
+            "hevc_videotoolbox" | "videotoolbox" | "vt" => Ok(Self::HevcVideotoolbox),
+            "h264_vaapi" | "vaapi" => Ok(Self::H264Vaapi),
+            "auto" => Ok(Self::Auto),
+            other => Err(format!(
+                "Unsupported video encoder '{other}'. Expected one of: libx264, h264_nvenc, hevc_videotoolbox, h264_vaapi, auto"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Libx264 => "libx264",
+            Self::H264Nvenc => "h264_nvenc",
+            Self::HevcVideotoolbox => "hevc_videotoolbox",
+            Self::H264Vaapi => "h264_vaapi",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn probe_hw_encoder(candidate: Self) -> bool {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=black:s=64x64:d=0.04:r=25",
+        ]);
+        match candidate {
+            Self::H264Nvenc => {
+                cmd.args(["-c:v", "h264_nvenc", "-preset", "p4", "-rc", "vbr", "-cq", "20", "-b:v", "0", "-pix_fmt", "yuv420p"]);
+            }
+            Self::HevcVideotoolbox => {
+                cmd.args(["-c:v", "hevc_videotoolbox", "-q:v", "65", "-pix_fmt", "yuv420p"]);
+            }
+            Self::H264Vaapi => {
+                if !Path::new("/dev/dri/renderD128").exists() {
+                    return false;
+                }
+                cmd.args(["-vaapi_device", "/dev/dri/renderD128", "-vf", "format=nv12,hwupload", "-c:v", "h264_vaapi", "-qp", "20"]);
+            }
+            Self::Libx264 | Self::Auto => return true,
+        }
+        cmd.args(["-f", "null", "-"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    pub fn resolve(self) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        static AUTO_RESOLVED: OnceLock<VideoEncoder> = OnceLock::new();
+        *AUTO_RESOLVED.get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            let candidates = [Self::HevcVideotoolbox];
+            #[cfg(target_os = "windows")]
+            let candidates = [Self::H264Nvenc];
+            #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+            let candidates = [Self::H264Nvenc, Self::H264Vaapi];
+
+            for cand in candidates {
+                if Self::probe_hw_encoder(cand) {
+                    return cand;
+                }
+            }
+            Self::Libx264
+        })
+    }
+}
 
 // ---------------------------------------------------------------------------
 // GPU Uniforms & Data Layouts
@@ -206,6 +297,13 @@ impl StageBGpuState {
         }
         if !data.is_empty() {
             queue.write_buffer(&self.dynamic_src_buf, 0, data);
+        }
+    }
+
+    fn touch_static(&mut self, key: u64) {
+        if let Some(pos) = self.static_order.iter().position(|&k| k == key) {
+            self.static_order.remove(pos);
+            self.static_order.push_back(key);
         }
     }
 
@@ -419,6 +517,7 @@ pub struct GpuEngine {
     media_cache: MediaCache,
     subtitle_cache: HashMap<u64, Vec<SubtitleCue>>,
     layer_raster_cache: BoundedRasterCache,
+    code_card_strip_cache: HashMap<u64, Option<PreRenderedCodeCard>>,
     overlay_cpu: Vec<u8>,
     last_overlay_sig: OverlaySig,
 }
@@ -717,6 +816,7 @@ impl GpuEngine {
                 MAX_RASTER_CACHE_ENTRIES,
                 MAX_RASTER_CACHE_BYTES,
             ),
+            code_card_strip_cache: HashMap::new(),
             overlay_cpu,
             last_overlay_sig: OverlaySig::Uninitialized,
         })
@@ -1033,6 +1133,26 @@ impl GpuEngine {
             global_t,
             &res.scene.subtitles,
         )?;
+
+        // Reap any idle video decoders not referenced by the current frame's scene(s)
+        // so long multi-scene renders never leave background ffmpeg decoders lingering.
+        if self.media_cache.streaming_mode() {
+            let mut active_vids: Vec<PathBuf> = Vec::new();
+            let collect = |sc: &SceneSpec, out: &mut Vec<PathBuf>| {
+                for l in &sc.layers {
+                    if let LayerKind::Video { ref source, .. } = l.kind {
+                        out.push(spec.resolve_path(source));
+                    }
+                }
+            };
+            if let Some(ref tr) = res.transition {
+                collect(tr.outgoing_scene, &mut active_vids);
+                collect(tr.incoming_scene, &mut active_vids);
+            } else {
+                collect(res.scene, &mut active_vids);
+            }
+            self.media_cache.retain_video_streams(&active_vids);
+        }
 
         let byte_len = (self.width as u64)
             .checked_mul(self.height as u64)
@@ -1632,31 +1752,69 @@ impl GpuEngine {
                     layer_prog,
                 );
                 if blur_rad.is_some() || (src.data.len() as u64) > max_src_bytes {
-                    let mut buf = media::sample_transformed(
-                        src,
-                        lw,
-                        lh,
-                        *fit,
-                        *crop,
-                        *zoom_start,
-                        *zoom_end,
-                        *pan_start,
-                        *pan_end,
-                        layer_prog,
-                    );
-                    if let Some(rad) = blur_rad {
-                        box_blur_rgba(&mut buf, rad);
+                    let mut bh = DefaultHasher::new();
+                    "stage_b_img_blur".hash(&mut bh);
+                    path.hash(&mut bh);
+                    lw.hash(&mut bh);
+                    lh.hash(&mut bh);
+                    for v in tf.src_uv {
+                        v.to_bits().hash(&mut bh);
                     }
-                    self.stage_b_gpu
-                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
-                    (
-                        StageBSrcRef::Dynamic,
-                        buf.width,
-                        buf.height,
-                        [0.0, 0.0, 1.0, 1.0],
-                        [0.0, 0.0, 1.0, 1.0],
-                        true,
-                    )
+                    for v in tf.dst_rect {
+                        v.to_bits().hash(&mut bh);
+                    }
+                    blur_rad.hash(&mut bh);
+                    let blur_key = bh.finish();
+                    if self.stage_b_gpu.static_cache.contains_key(&blur_key) {
+                        self.stage_b_gpu.touch_static(blur_key);
+                        (
+                            StageBSrcRef::Static(blur_key),
+                            lw,
+                            lh,
+                            [0.0, 0.0, 1.0, 1.0],
+                            [0.0, 0.0, 1.0, 1.0],
+                            true,
+                        )
+                    } else {
+                        let mut buf = media::sample_transformed(
+                            src,
+                            lw,
+                            lh,
+                            *fit,
+                            *crop,
+                            *zoom_start,
+                            *zoom_end,
+                            *pan_start,
+                            *pan_end,
+                            layer_prog,
+                        );
+                        if let Some(rad) = blur_rad {
+                            box_blur_rgba(&mut buf, rad);
+                        }
+                        if (buf.data.len() as u64) <= max_src_bytes {
+                            self.stage_b_gpu
+                                .ensure_static_src(&self.device, blur_key, &buf.data);
+                            (
+                                StageBSrcRef::Static(blur_key),
+                                buf.width,
+                                buf.height,
+                                [0.0, 0.0, 1.0, 1.0],
+                                [0.0, 0.0, 1.0, 1.0],
+                                true,
+                            )
+                        } else {
+                            self.stage_b_gpu
+                                .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                            (
+                                StageBSrcRef::Dynamic,
+                                buf.width,
+                                buf.height,
+                                [0.0, 0.0, 1.0, 1.0],
+                                [0.0, 0.0, 1.0, 1.0],
+                                true,
+                            )
+                        }
+                    }
                 } else {
                     let mut h = DefaultHasher::new();
                     "stage_b_img".hash(&mut h);
@@ -1851,56 +2009,82 @@ impl GpuEngine {
                     self.code_font_cache.insert(resolved_font.clone(), loaded);
                 }
                 let scroll = scroll_y.evaluate(local_t, beat_pulse);
-                let mut hasher = DefaultHasher::new();
-                "code_card".hash(&mut hasher);
-                lw.hash(&mut hasher);
-                lh.hash(&mut hasher);
-                source_text.hash(&mut hasher);
-                language.hash(&mut hasher);
-                title.hash(&mut hasher);
-                theme.hash(&mut hasher);
-                resolved_font.hash(&mut hasher);
-                font_size.to_bits().hash(&mut hasher);
-                line_numbers.hash(&mut hasher);
-                start_line.hash(&mut hasher);
-                format!("{focus_lines:?}").hash(&mut hasher);
-                dim_opacity.to_bits().hash(&mut hasher);
-                format!("{badges:?}").hash(&mut hasher);
-                border_radius.to_bits().hash(&mut hasher);
-                padding.to_bits().hash(&mut hasher);
-                ((scroll * 2.0).round() as i32).hash(&mut hasher);
-                let cache_key = hasher.finish();
-                if self.layer_raster_cache.get(cache_key).is_none() {
-                    let fonts = self
-                        .code_font_cache
-                        .get(&resolved_font)
-                        .expect("inserted font set");
-                    let card_spec = CodeCardSpec {
-                        code: &source_text,
-                        language,
-                        title: title.as_deref(),
-                        theme: theme.as_deref(),
-                        font_path: resolved_font.as_deref(),
-                        font_size: *font_size,
-                        line_numbers: *line_numbers,
-                        start_line: *start_line,
-                        focus_lines,
-                        dim_opacity: *dim_opacity,
-                        badges,
-                        border_radius: *border_radius,
-                        padding: *padding,
-                        scroll_y: scroll,
+                let mut base_hasher = DefaultHasher::new();
+                "code_card_base".hash(&mut base_hasher);
+                lw.hash(&mut base_hasher);
+                lh.hash(&mut base_hasher);
+                source_text.hash(&mut base_hasher);
+                language.hash(&mut base_hasher);
+                title.hash(&mut base_hasher);
+                theme.hash(&mut base_hasher);
+                resolved_font.hash(&mut base_hasher);
+                font_size.to_bits().hash(&mut base_hasher);
+                line_numbers.hash(&mut base_hasher);
+                start_line.hash(&mut base_hasher);
+                format!("{focus_lines:?}").hash(&mut base_hasher);
+                dim_opacity.to_bits().hash(&mut base_hasher);
+                format!("{badges:?}").hash(&mut base_hasher);
+                border_radius.to_bits().hash(&mut base_hasher);
+                padding.to_bits().hash(&mut base_hasher);
+                let base_key = base_hasher.finish();
+
+                if !scroll_y.is_scalar() {
+                    // Animated scrolling CodeCard: pre-render full code strip once, then fast row-memcpy!
+                    if !self.code_card_strip_cache.contains_key(&base_key) {
+                        if self.code_card_strip_cache.len() >= 8 {
+                            self.code_card_strip_cache.clear();
+                        }
+                        let fonts = self
+                            .code_font_cache
+                            .get(&resolved_font)
+                            .expect("inserted font set");
+                        let card_spec = CodeCardSpec {
+                            code: &source_text,
+                            language,
+                            title: title.as_deref(),
+                            theme: theme.as_deref(),
+                            font_path: resolved_font.as_deref(),
+                            font_size: *font_size,
+                            line_numbers: *line_numbers,
+                            start_line: *start_line,
+                            focus_lines,
+                            dim_opacity: *dim_opacity,
+                            badges,
+                            border_radius: *border_radius,
+                            padding: *padding,
+                            scroll_y: 0.0,
+                        };
+                        let strip = PreRenderedCodeCard::build(&card_spec, lw, lh, fonts)?;
+                        self.code_card_strip_cache.insert(base_key, strip);
+                    }
+                    let mut buf = if let Some(Some(strip)) = self.code_card_strip_cache.get(&base_key) {
+                        strip.compose_at_scroll(scroll)
+                    } else {
+                        let fonts = self
+                            .code_font_cache
+                            .get(&resolved_font)
+                            .expect("inserted font set");
+                        let card_spec = CodeCardSpec {
+                            code: &source_text,
+                            language,
+                            title: title.as_deref(),
+                            theme: theme.as_deref(),
+                            font_path: resolved_font.as_deref(),
+                            font_size: *font_size,
+                            line_numbers: *line_numbers,
+                            start_line: *start_line,
+                            focus_lines,
+                            dim_opacity: *dim_opacity,
+                            badges,
+                            border_radius: *border_radius,
+                            padding: *padding,
+                            scroll_y: scroll,
+                        };
+                        code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?
                     };
-                    let rendered = code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?;
-                    self.layer_raster_cache.insert(cache_key, rendered);
-                }
-                let hit = self
-                    .layer_raster_cache
-                    .get(cache_key)
-                    .expect("code_card cached");
-                if let Some(rad) = blur_rad {
-                    let mut buf = hit.clone();
-                    box_blur_rgba(&mut buf, rad);
+                    if let Some(rad) = blur_rad {
+                        box_blur_rgba(&mut buf, rad);
+                    }
                     self.stage_b_gpu
                         .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
                     (
@@ -1912,19 +2096,67 @@ impl GpuEngine {
                         true,
                     )
                 } else {
-                    let w = hit.width;
-                    let h_px = hit.height;
-                    let data_ref = hit.data.as_slice();
-                    self.stage_b_gpu
-                        .ensure_static_src(&self.device, cache_key, data_ref);
-                    (
-                        StageBSrcRef::Static(cache_key),
-                        w,
-                        h_px,
-                        [0.0, 0.0, 1.0, 1.0],
-                        [0.0, 0.0, 1.0, 1.0],
-                        true,
-                    )
+                    let mut hasher = DefaultHasher::new();
+                    base_key.hash(&mut hasher);
+                    ((scroll * 2.0).round() as i32).hash(&mut hasher);
+                    blur_rad.hash(&mut hasher);
+                    let cache_key = hasher.finish();
+                    if self.stage_b_gpu.static_cache.contains_key(&cache_key) {
+                        self.stage_b_gpu.touch_static(cache_key);
+                        (
+                            StageBSrcRef::Static(cache_key),
+                            lw,
+                            lh,
+                            [0.0, 0.0, 1.0, 1.0],
+                            [0.0, 0.0, 1.0, 1.0],
+                            true,
+                        )
+                    } else {
+                        if self.layer_raster_cache.get(cache_key).is_none() {
+                            let fonts = self
+                                .code_font_cache
+                                .get(&resolved_font)
+                                .expect("inserted font set");
+                            let card_spec = CodeCardSpec {
+                                code: &source_text,
+                                language,
+                                title: title.as_deref(),
+                                theme: theme.as_deref(),
+                                font_path: resolved_font.as_deref(),
+                                font_size: *font_size,
+                                line_numbers: *line_numbers,
+                                start_line: *start_line,
+                                focus_lines,
+                                dim_opacity: *dim_opacity,
+                                badges,
+                                border_radius: *border_radius,
+                                padding: *padding,
+                                scroll_y: scroll,
+                            };
+                            let mut rendered =
+                                code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?;
+                            if let Some(rad) = blur_rad {
+                                box_blur_rgba(&mut rendered, rad);
+                            }
+                            self.layer_raster_cache.insert(cache_key, rendered);
+                        }
+                        let hit = self
+                            .layer_raster_cache
+                            .get(cache_key)
+                            .expect("code_card cached");
+                        let w = hit.width;
+                        let h_px = hit.height;
+                        self.stage_b_gpu
+                            .ensure_static_src(&self.device, cache_key, &hit.data);
+                        (
+                            StageBSrcRef::Static(cache_key),
+                            w,
+                            h_px,
+                            [0.0, 0.0, 1.0, 1.0],
+                            [0.0, 0.0, 1.0, 1.0],
+                            true,
+                        )
+                    }
                 }
             }
             LayerKind::Vector { paths } => {
@@ -1932,37 +2164,37 @@ impl GpuEngine {
                 "vector".hash(&mut hasher);
                 lw.hash(&mut hasher);
                 lh.hash(&mut hasher);
+                blur_rad.hash(&mut hasher);
                 if let Ok(s) = serde_json::to_string(paths) {
                     s.hash(&mut hasher);
                 }
                 let cache_key = hasher.finish();
-                if self.layer_raster_cache.get(cache_key).is_none() {
-                    let rendered = vector::render_vector_paths(paths, lw, lh)?;
-                    self.layer_raster_cache.insert(cache_key, rendered);
-                }
-                let hit = self
-                    .layer_raster_cache
-                    .get(cache_key)
-                    .expect("vector cached");
-                if let Some(rad) = blur_rad {
-                    let mut buf = hit.clone();
-                    box_blur_rgba(&mut buf, rad);
-                    self.stage_b_gpu
-                        .ensure_dynamic_src(&self.device, &self.queue, &buf.data);
+                if self.stage_b_gpu.static_cache.contains_key(&cache_key) {
+                    self.stage_b_gpu.touch_static(cache_key);
                     (
-                        StageBSrcRef::Dynamic,
-                        buf.width,
-                        buf.height,
+                        StageBSrcRef::Static(cache_key),
+                        lw,
+                        lh,
                         [0.0, 0.0, 1.0, 1.0],
                         [0.0, 0.0, 1.0, 1.0],
                         true,
                     )
                 } else {
+                    if self.layer_raster_cache.get(cache_key).is_none() {
+                        let mut rendered = vector::render_vector_paths(paths, lw, lh)?;
+                        if let Some(rad) = blur_rad {
+                            box_blur_rgba(&mut rendered, rad);
+                        }
+                        self.layer_raster_cache.insert(cache_key, rendered);
+                    }
+                    let hit = self
+                        .layer_raster_cache
+                        .get(cache_key)
+                        .expect("vector cached");
                     let w = hit.width;
                     let h_px = hit.height;
-                    let data_ref = hit.data.as_slice();
                     self.stage_b_gpu
-                        .ensure_static_src(&self.device, cache_key, data_ref);
+                        .ensure_static_src(&self.device, cache_key, &hit.data);
                     (
                         StageBSrcRef::Static(cache_key),
                         w,
@@ -2992,6 +3224,16 @@ impl GpuEngine {
         self.render_mp4_range(spec, 0, total_frames, out_mp4, true)
     }
 
+    pub fn render_mp4_with_encoder(
+        &mut self,
+        spec: &FilmSpec,
+        out_mp4: &Path,
+        encoder: VideoEncoder,
+    ) -> Result<(u32, f64), String> {
+        let total_frames = spec.total_frames();
+        self.render_mp4_range_with_encoder(spec, 0, total_frames, out_mp4, true, encoder)
+    }
+
     pub fn render_mp4_range(
         &mut self,
         spec: &FilmSpec,
@@ -3000,6 +3242,31 @@ impl GpuEngine {
         out_mp4: &Path,
         include_audio: bool,
     ) -> Result<(u32, f64), String> {
+        self.render_mp4_range_with_encoder(
+            spec,
+            start_frame,
+            end_frame,
+            out_mp4,
+            include_audio,
+            VideoEncoder::Libx264,
+        )
+    }
+
+    pub fn render_mp4_range_with_encoder(
+        &mut self,
+        spec: &FilmSpec,
+        start_frame: u32,
+        end_frame: u32,
+        out_mp4: &Path,
+        include_audio: bool,
+        encoder: VideoEncoder,
+    ) -> Result<(u32, f64), String> {
+        if self.width % 2 != 0 || self.height % 2 != 0 {
+            return Err(format!(
+                "MP4 encoding with yuv420p requires even width and height, got {}x{}",
+                self.width, self.height
+            ));
+        }
         let total_frames = spec.total_frames();
         if start_frame >= end_frame || end_frame > total_frames {
             return Err(format!(
@@ -3008,10 +3275,32 @@ impl GpuEngine {
             ));
         }
 
+        let resolved = encoder.resolve();
         let prev_streaming = self.media_cache.streaming_mode();
         self.media_cache.set_streaming_mode(true);
-        let result = self.render_mp4_range_inner(spec, start_frame, end_frame, out_mp4, include_audio);
+        let mut result = self.render_mp4_range_inner(
+            spec,
+            start_frame,
+            end_frame,
+            out_mp4,
+            include_audio,
+            resolved,
+        );
+        // Graceful fallback to libx264 when `auto` hardware encoding fails (e.g. NVENC session cap).
+        if result.is_err() && encoder == VideoEncoder::Auto && resolved != VideoEncoder::Libx264 {
+            result = self.render_mp4_range_inner(
+                spec,
+                start_frame,
+                end_frame,
+                out_mp4,
+                include_audio,
+                VideoEncoder::Libx264,
+            );
+        }
         self.media_cache.set_streaming_mode(prev_streaming);
+        if !prev_streaming {
+            self.media_cache.close_video_streams();
+        }
         result
     }
 
@@ -3022,6 +3311,7 @@ impl GpuEngine {
         end_frame: u32,
         out_mp4: &Path,
         include_audio: bool,
+        encoder: VideoEncoder,
     ) -> Result<(u32, f64), String> {
         let mut _temp_wav_guard: Option<TempWavGuard> = None;
         let mut audio_input_path: Option<PathBuf> = None;
@@ -3034,8 +3324,7 @@ impl GpuEngine {
                     audio_input_path = Some(guard.path().to_path_buf());
                     _temp_wav_guard = Some(guard);
                 }
-            } else if let Some(ref rel_audio) = spec.audio {
-                let resolved = spec.resolve_path(rel_audio);
+            } else if let Some(resolved) = audio::direct_audio_path(spec) {
                 if !resolved.exists() {
                     return Err(format!(
                         "Audio file not found: {}",
@@ -3047,8 +3336,11 @@ impl GpuEngine {
         }
 
         let mut cmd = Command::new("ffmpeg");
+        cmd.arg("-y");
+        if encoder == VideoEncoder::H264Vaapi {
+            cmd.args(["-vaapi_device", "/dev/dri/renderD128"]);
+        }
         cmd.args([
-            "-y",
             "-f",
             "rawvideo",
             "-vcodec",
@@ -3063,21 +3355,97 @@ impl GpuEngine {
             "-",
         ]);
         if let Some(ref a_path) = audio_input_path {
+            if start_frame > 0 {
+                let start_sec = (start_frame as f64) / (spec.fps.max(1) as f64);
+                let range_dur = ((end_frame - start_frame) as f64) / (spec.fps.max(1) as f64);
+                cmd.args([
+                    "-ss",
+                    &format!("{start_sec:.6}"),
+                    "-t",
+                    &format!("{range_dur:.6}"),
+                ]);
+            }
             cmd.arg("-i").arg(a_path);
         }
+
+        const BT709_VF: &str =
+            "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+        const BT709_VAAPI_VF: &str =
+            "scale=out_color_matrix=bt709:out_range=tv,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv,format=nv12,hwupload";
+
+        cmd.args(["-filter_threads", "4"]);
+        match encoder {
+            VideoEncoder::Libx264 | VideoEncoder::Auto => {
+                cmd.args([
+                    "-vf",
+                    BT709_VF,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "20",
+                    "-threads",
+                    "6",
+                    "-x264-params",
+                    "rc-lookahead=12:threads=6",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            VideoEncoder::H264Nvenc => {
+                cmd.args([
+                    "-vf",
+                    BT709_VF,
+                    "-c:v",
+                    "h264_nvenc",
+                    "-preset",
+                    "p4",
+                    "-rc",
+                    "vbr",
+                    "-cq",
+                    "20",
+                    "-b:v",
+                    "0",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            VideoEncoder::HevcVideotoolbox => {
+                cmd.args([
+                    "-vf",
+                    BT709_VF,
+                    "-c:v",
+                    "hevc_videotoolbox",
+                    "-q:v",
+                    "65",
+                    "-tag:v",
+                    "hvc1",
+                    "-pix_fmt",
+                    "yuv420p",
+                ]);
+            }
+            VideoEncoder::H264Vaapi => {
+                cmd.args([
+                    "-vf",
+                    BT709_VAAPI_VF,
+                    "-c:v",
+                    "h264_vaapi",
+                    "-qp",
+                    "20",
+                ]);
+            }
+        }
+
         cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "20",
-            "-threads",
-            "6",
-            "-x264-params",
-            "rc-lookahead=12:threads=6",
-            "-pix_fmt",
-            "yuv420p",
+            "-colorspace",
+            "bt709",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-color_range",
+            "tv",
             "-movflags",
             "+faststart",
         ]);
@@ -5399,6 +5767,125 @@ mod tests {
                 "blur mismatch at byte {i}: got {got}, want {want}"
             );
         }
+    }
+
+    #[test]
+    fn encoder_parse_odd_dim_guard_bt709_and_start_frame_audio_sync() {
+        assert_eq!(VideoEncoder::parse("libx264").unwrap(), VideoEncoder::Libx264);
+        assert_eq!(VideoEncoder::parse("h264_nvenc").unwrap(), VideoEncoder::H264Nvenc);
+        assert_eq!(
+            VideoEncoder::parse("hevc_videotoolbox").unwrap(),
+            VideoEncoder::HevcVideotoolbox
+        );
+        assert_eq!(VideoEncoder::parse("h264_vaapi").unwrap(), VideoEncoder::H264Vaapi);
+        assert_eq!(VideoEncoder::parse("auto").unwrap(), VideoEncoder::Auto);
+        assert!(VideoEncoder::parse("invalid_codec").is_err());
+
+        // Odd dimensions must fail fast before spawning FFmpeg
+        let mut odd_eng = match GpuEngine::new_with_options(161, 91, false) {
+            Ok(e) => e,
+            Err(e)
+                if std::env::var("OXIDEREEL_ALLOW_NO_GPU").is_ok()
+                    && e == "No suitable GPU adapter found" =>
+            {
+                return
+            }
+            Err(e) => panic!("GPU init failed: {e}"),
+        };
+        let odd_spec = FilmSpec {
+            width: 161,
+            height: 91,
+            fps: 30,
+            scenes: vec![SceneSpec {
+                id: "odd".to_string(),
+                duration: 0.2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "oxidereel_issue9_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let odd_err = odd_eng
+            .render_mp4(&odd_spec, &tmp_dir.join("odd.mp4"))
+            .unwrap_err();
+        assert!(
+            odd_err.contains("even width and height"),
+            "Expected even-dimension validation error, got: {odd_err}"
+        );
+
+        // BT.709 color tags + --start-frame 30 audio alignment test:
+        // Create 2.0s WAV: silence in [0.0, 1.0s), loud 1kHz sine in [1.0, 2.0s).
+        let sr = audio::SAMPLE_RATE as usize;
+        let mut wav_samples = vec![0.0f32; sr * 2 * 2];
+        for f in sr..(sr * 2) {
+            let s = 0.6 * (2.0 * std::f32::consts::PI * 1000.0 * (f as f32) / (sr as f32)).sin();
+            wav_samples[f * 2] = s;
+            wav_samples[f * 2 + 1] = s;
+        }
+        let wav_path = tmp_dir.join("start_frame_sync.wav");
+        audio::write_wav_f32(&wav_path, &wav_samples, audio::SAMPLE_RATE).unwrap();
+
+        let mut eng = match GpuEngine::new_with_options(160, 90, false) {
+            Ok(e) => e,
+            Err(e)
+                if std::env::var("OXIDEREEL_ALLOW_NO_GPU").is_ok()
+                    && e == "No suitable GPU adapter found" =>
+            {
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return;
+            }
+            Err(e) => panic!("GPU init failed: {e}"),
+        };
+        let sync_spec = FilmSpec {
+            width: 160,
+            height: 90,
+            fps: 30,
+            audio: Some(wav_path.to_string_lossy().to_string()),
+            scenes: vec![SceneSpec {
+                id: "sync".to_string(),
+                duration: 2.0,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out_mp4 = tmp_dir.join("range_from_30.mp4");
+        let (nf, _) = eng
+            .render_mp4_range(&sync_spec, 30, 60, &out_mp4, true)
+            .expect("render range [30..60) with aligned audio");
+        assert_eq!(nf, 30);
+
+        // Verify BT.709 color tags via ffprobe
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=color_space,color_primaries,color_transfer",
+                "-of",
+                "default=noprint_wrappers=1",
+            ])
+            .arg(&out_mp4)
+            .output()
+            .expect("ffprobe color metadata");
+        let probe_str = String::from_utf8_lossy(&probe.stdout);
+        assert!(probe_str.contains("color_space=bt709"), "probe: {probe_str}");
+        assert!(probe_str.contains("color_primaries=bt709"), "probe: {probe_str}");
+        assert!(probe_str.contains("color_transfer=bt709"), "probe: {probe_str}");
+
+        // Verify rendered audio starts at t=1.0s (loud 1kHz tone, NOT the silent [0..1s) half!)
+        let decoded = audio::decode_audio_f32(&out_mp4).expect("decode range mp4 audio");
+        let rms: f32 = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len().max(1) as f32).sqrt();
+        assert!(
+            rms > 0.25,
+            "Expected --start-frame 30 to seek audio to loud 1.0s segment, got RMS={rms}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
