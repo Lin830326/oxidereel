@@ -1,6 +1,6 @@
 [package]
 name = "oxidereel"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Code-first headless Rust + wgpu GPU video & motion-graphics engine for AI agents. A 100x faster native alternative to Remotion and MoviePy."
 license = "MIT"
@@ -16,7 +16,9 @@ exclude = [
     "target/",
     "*.mp4",
     "*.png",
+    "*.jpg",
     "*.wav",
+    "benchmarks/",
 ]
 
 [dependencies]

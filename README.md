@@ -34,6 +34,10 @@ Clone https://github.com/Lin830326/oxidereel, run `cargo test`, then run `oxider
 
 If OxideReel speeds up your video or AI agent pipeline, consider starring the repository: [![Star on GitHub](https://img.shields.io/github/stars/Lin830326/oxidereel?style=social)](https://github.com/Lin830326/oxidereel)
 
+https://github.com/user-attachments/assets/528b13cc-0602-48d4-ba56-55a2d3a7d13b
+
+*1080p 30 fps 99-part 6-wheel Cyber Racer exploded-view showcase — composited with English HUD, 18 px syntax-highlighted telemetry card, and broadcast ITU-R BS.1770-4 (`-14.3 LUFS`) audio in **5.91 s (50.75 fps, 4-shard)** / **10.39 s (28.87 fps, single process)** on RTX 3060 Ti.*
+
 ---
 
 <a id="why-oxidereel"></a>
@@ -45,7 +49,7 @@ If OxideReel speeds up your video or AI agent pipeline, consider starring the re
 | **Remotion** | Headless Chromium + React | ANGLE / WebGL / swangle | Browser render overhead | Skills / Studio WebMCP |
 | **MoviePy / Pillow** | Python + NumPy + Pillow | CPU only | ~4-6 fps typical CPU | Script only |
 | **Bloodshot** | Blood `0.0.23` native binary | Experimental on Windows | Fast on Apple Silicon | CLI + external MCP |
-| **OxideReel v0.2.0** | **Single Rust binary + `wgpu` 24** | **Native Vulkan / DX12** | **126.8 fps engine stream (91.6 fps CLI wall-clock, RTX 3060 Ti)** | **Built-in 8-tool MCP + HTTP/WS preview** |
+| **OxideReel v0.2.1** | **Single Rust binary + `wgpu` 24** | **Native Vulkan / DX12** | **126.8 fps procedural / 50.75 fps 4-shard 1080p plates (RTX 3060 Ti)** | **Built-in 8-tool MCP + HTTP/WS preview** |
 
 ---
 
