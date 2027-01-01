@@ -7,13 +7,18 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
 const WS_MAGIC_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const MAX_WS_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS: usize = 64;
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+const MAX_ACTIVE_CONNECTIONS: usize = 64;
+const PARTIAL_READ_DEADLINE_SECS: u64 = 10;
 
 #[derive(Debug, Clone)]
 pub struct PreviewServerConfig {
@@ -177,15 +182,36 @@ pub fn start_preview_server(config: PreviewServerConfig) -> Result<PreviewServer
 
     let shutdown = Arc::new(AtomicBool::new(false));
     let shutdown_flag = Arc::clone(&shutdown);
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     let join_handle = thread::spawn(move || {
         while !shutdown_flag.load(Ordering::SeqCst) {
             match listener.accept() {
-                Ok((stream, _peer)) => {
+                Ok((mut stream, _peer)) => {
+                    let prev = active_conns.fetch_add(1, Ordering::SeqCst);
+                    if prev >= MAX_ACTIVE_CONNECTIONS {
+                        active_conns.fetch_sub(1, Ordering::SeqCst);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                        let _ = write_json_response(
+                            &mut stream,
+                            "503 Service Unavailable",
+                            &json!({ "error": "Too many concurrent preview connections" }),
+                        );
+                        continue;
+                    }
                     let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
                     let st = Arc::clone(&state);
                     let sd = Arc::clone(&shutdown_flag);
+                    let counter = Arc::clone(&active_conns);
                     thread::spawn(move || {
+                        struct ConnGuard(Arc<AtomicUsize>);
+                        impl Drop for ConnGuard {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let _guard = ConnGuard(counter);
                         handle_connection(stream, st, sd);
                     });
                 }
@@ -226,19 +252,54 @@ struct HttpRequest {
     headers: HashMap<String, String>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, String> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-
-    let mut request_line = String::new();
-    let n = reader
-        .read_line(&mut request_line)
-        .map_err(|e| format!("HTTP read error: {e}"))?;
-    if n == 0 {
-        return Ok(None);
+fn read_bounded_http_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .map_err(|e| format!("HTTP read error: {e}"))?;
+        if avail.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if buf.len() + nl + 1 > max_bytes {
+                return Err(format!("HTTP line exceeds {max_bytes} bytes"));
+            }
+            buf.extend_from_slice(&avail[..=nl]);
+            reader.consume(nl + 1);
+            break;
+        } else {
+            let len = avail.len();
+            if buf.len() + len > max_bytes {
+                return Err(format!("HTTP line exceeds {max_bytes} bytes"));
+            }
+            buf.extend_from_slice(avail);
+            reader.consume(len);
+        }
     }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| "Invalid UTF-8 in HTTP request".to_string())
+}
 
-    let parts: Vec<&str> = request_line.trim_end_matches(&['\r', '\n'][..]).split_whitespace().collect();
+fn read_http_request(reader: &mut BufReader<TcpStream>) -> Result<Option<HttpRequest>, String> {
+    let _ = reader.get_ref().set_read_timeout(Some(Duration::from_secs(10)));
+
+    let request_line = match read_bounded_http_line(reader, MAX_HTTP_LINE_BYTES)? {
+        Some(line) => line,
+        None => return Ok(None),
+    };
+
+    let parts: Vec<&str> = request_line
+        .trim_end_matches(&['\r', '\n'][..])
+        .split_whitespace()
+        .collect();
     if parts.len() < 2 {
         return Err("Malformed HTTP request line".to_string());
     }
@@ -249,21 +310,32 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, Stri
         None => (raw_target.to_string(), String::new()),
     };
 
-    let mut headers = HashMap::new();
-    loop {
-        let mut line = String::new();
-        let read_bytes = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("HTTP header read error: {e}"))?;
-        if read_bytes == 0 {
-            break;
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut header_count = 0usize;
+    let mut total_bytes = request_line.len();
+    while let Some(line) = read_bounded_http_line(reader, MAX_HTTP_LINE_BYTES)? {
+        total_bytes += line.len();
+        if total_bytes > MAX_HTTP_HEADER_BYTES {
+            return Err("HTTP headers exceed maximum allowed size".to_string());
         }
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             break;
         }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err("Too many HTTP headers".to_string());
+        }
         if let Some((k, v)) = trimmed.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            headers
+                .entry(key)
+                .and_modify(|existing| {
+                    existing.push_str(", ");
+                    existing.push_str(val);
+                })
+                .or_insert_with(|| val.to_string());
         }
     }
 
@@ -275,35 +347,77 @@ fn read_http_request(stream: &mut TcpStream) -> Result<Option<HttpRequest>, Stri
     }))
 }
 
+fn is_allowed_local_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or("");
+    let host_port = rest.split('/').next().unwrap_or("");
+    let host = if let Some(after) = host_port.strip_prefix('[') {
+        after.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 fn handle_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     state: Arc<Mutex<PreviewState>>,
     shutdown: Arc<AtomicBool>,
 ) {
-    let req = match read_http_request(&mut stream) {
+    let mut writer = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return,
+    };
+    let mut reader = BufReader::new(stream);
+
+    let req = match read_http_request(&mut reader) {
         Ok(Some(r)) => r,
         Ok(None) => return,
         Err(e) => {
-            let _ = write_json_response(&mut stream, "400 Bad Request", &json!({ "error": e }));
+            let status = if e.contains("exceed") || e.contains("Too many") {
+                "431 Request Header Fields Too Large"
+            } else {
+                "400 Bad Request"
+            };
+            let _ = write_json_response(&mut writer, status, &json!({ "error": e }));
             return;
         }
     };
 
-    if req.path == "/ws" {
-        if let Err(e) = upgrade_and_run_ws(stream, &req, state, shutdown) {
-            eprintln!("[preview ws] {e}");
+    if let Some(origin) = req.headers.get("origin") {
+        if !is_allowed_local_origin(origin) {
+            let _ = write_json_response(
+                &mut writer,
+                "403 Forbidden",
+                &json!({ "error": "Cross-site origin rejected by local preview server" }),
+            );
+            return;
         }
-        return;
     }
 
     if req.method != "GET" {
         let _ = write_json_response(
-            &mut stream,
+            &mut writer,
             "405 Method Not Allowed",
             &json!({ "error": "Only GET is supported" }),
         );
         return;
     }
+
+    if req.path == "/ws" {
+        if let Err(e) = upgrade_and_run_ws(reader, writer, &req, state, shutdown) {
+            eprintln!("[preview ws] {e}");
+        }
+        return;
+    }
+
+    let mut stream = writer;
 
     if req.path == "/" || req.path == "/index.html" {
         let html = build_preview_html();
@@ -403,7 +517,7 @@ fn write_http_response(
     body: &[u8],
 ) -> io::Result<()> {
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(header.as_bytes())?;
@@ -482,6 +596,7 @@ fn hex_val(b: u8) -> Option<u8> {
 // ---------------------------------------------------------------------------
 
 fn upgrade_and_run_ws(
+    mut reader: BufReader<TcpStream>,
     mut stream: TcpStream,
     req: &HttpRequest,
     state: Arc<Mutex<PreviewState>>,
@@ -494,12 +609,21 @@ fn upgrade_and_run_ws(
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
     let ws_key = req.headers.get("sec-websocket-key");
+    let ws_version = req
+        .headers
+        .get("sec-websocket-version")
+        .map(|s| s.trim())
+        .unwrap_or("");
 
     let has_upgrade_conn = connection
         .split(',')
         .any(|tok| tok.trim() == "upgrade");
 
-    if !upgrade.eq_ignore_ascii_case("websocket") || !has_upgrade_conn || ws_key.is_none() {
+    if !upgrade.eq_ignore_ascii_case("websocket")
+        || !has_upgrade_conn
+        || ws_key.is_none()
+        || (!ws_version.is_empty() && ws_version != "13")
+    {
         let _ = write_json_response(
             &mut stream,
             "400 Bad Request",
@@ -517,15 +641,17 @@ fn upgrade_and_run_ws(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("WebSocket handshake write error: {e}"))?;
 
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = reader
+        .get_ref()
+        .set_read_timeout(Some(Duration::from_millis(250)));
 
     let mut frag_opcode: Option<u8> = None;
     let mut frag_buf: Vec<u8> = Vec::new();
 
     while !shutdown.load(Ordering::SeqCst) {
-        let frame = match read_ws_frame(&mut stream) {
+        let frame = match read_ws_frame(&mut reader, &shutdown, true) {
             Ok(Some(f)) => f,
-            Ok(None) => continue, // read timeout; re-check shutdown
+            Ok(None) => continue, // idle read timeout; re-check shutdown
             Err(WsReadError::Closed) => break,
             Err(WsReadError::Protocol(msg)) => {
                 let _ = write_ws_frame(&mut stream, 0x8, &1002u16.to_be_bytes());
@@ -693,17 +819,30 @@ enum WsReadError {
     Protocol(String),
 }
 
-fn read_exact_or_timeout(stream: &mut TcpStream, buf: &mut [u8]) -> Result<bool, WsReadError> {
+fn read_exact_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    buf: &mut [u8],
+    shutdown: &AtomicBool,
+    allow_idle_return: bool,
+) -> Result<bool, WsReadError> {
     let mut offset = 0usize;
+    let deadline = Instant::now() + Duration::from_secs(PARTIAL_READ_DEADLINE_SECS);
     while offset < buf.len() {
-        match stream.read(&mut buf[offset..]) {
+        if shutdown.load(Ordering::SeqCst) {
+            return Err(WsReadError::Closed);
+        }
+        match reader.read(&mut buf[offset..]) {
             Ok(0) => return Err(WsReadError::Closed),
             Ok(n) => offset += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                if offset == 0 {
+                if allow_idle_return && offset == 0 {
                     return Ok(false);
+                }
+                if Instant::now() >= deadline {
+                    return Err(WsReadError::Closed);
                 }
             }
             Err(e) => return Err(WsReadError::Protocol(format!("WebSocket read error: {e}"))),
@@ -712,31 +851,60 @@ fn read_exact_or_timeout(stream: &mut TcpStream, buf: &mut [u8]) -> Result<bool,
     Ok(true)
 }
 
-fn read_ws_frame(stream: &mut TcpStream) -> Result<Option<WsFrame>, WsReadError> {
+fn read_ws_frame(
+    reader: &mut BufReader<TcpStream>,
+    shutdown: &AtomicBool,
+    require_mask: bool,
+) -> Result<Option<WsFrame>, WsReadError> {
     let mut header = [0u8; 2];
-    if !read_exact_or_timeout(stream, &mut header)? {
+    if !read_exact_with_deadline(reader, &mut header, shutdown, true)? {
         return Ok(None);
     }
 
     let fin = (header[0] & 0x80) != 0;
+    let rsv = header[0] & 0x70;
     let opcode = header[0] & 0x0F;
     let masked = (header[1] & 0x80) != 0;
     let len_code = header[1] & 0x7F;
 
+    if rsv != 0 {
+        return Err(WsReadError::Protocol(
+            "Non-zero WebSocket RSV bits without negotiated extensions".to_string(),
+        ));
+    }
+    if require_mask && !masked {
+        return Err(WsReadError::Protocol(
+            "Client-to-server WebSocket frames must be masked (RFC 6455 §5.1)".to_string(),
+        ));
+    }
+
+    let is_control = opcode >= 0x8;
+    if is_control && !fin {
+        return Err(WsReadError::Protocol(
+            "Fragmented WebSocket control frames are forbidden (RFC 6455 §5.5)".to_string(),
+        ));
+    }
+
     let payload_len: usize = match len_code {
         0..=125 => len_code as usize,
         126 => {
-            let mut ext = [0u8; 2];
-            if !read_exact_or_timeout(stream, &mut ext)? {
-                return Err(WsReadError::Closed);
+            if is_control {
+                return Err(WsReadError::Protocol(
+                    "WebSocket control frame payload exceeds 125 bytes".to_string(),
+                ));
             }
+            let mut ext = [0u8; 2];
+            read_exact_with_deadline(reader, &mut ext, shutdown, false)?;
             u16::from_be_bytes(ext) as usize
         }
         127 => {
-            let mut ext = [0u8; 8];
-            if !read_exact_or_timeout(stream, &mut ext)? {
-                return Err(WsReadError::Closed);
+            if is_control {
+                return Err(WsReadError::Protocol(
+                    "WebSocket control frame payload exceeds 125 bytes".to_string(),
+                ));
             }
+            let mut ext = [0u8; 8];
+            read_exact_with_deadline(reader, &mut ext, shutdown, false)?;
             let raw_len = u64::from_be_bytes(ext);
             if raw_len > MAX_WS_PAYLOAD_BYTES as u64 {
                 return Err(WsReadError::Protocol(format!(
@@ -753,20 +921,29 @@ fn read_ws_frame(stream: &mut TcpStream) -> Result<Option<WsFrame>, WsReadError>
             "WebSocket frame too large ({payload_len} bytes)"
         )));
     }
+    if opcode == 0x8 && payload_len == 1 {
+        return Err(WsReadError::Protocol(
+            "Invalid 1-byte WebSocket Close payload (RFC 6455 §5.5.1)".to_string(),
+        ));
+    }
 
     let mask_key = if masked {
         let mut key = [0u8; 4];
-        if !read_exact_or_timeout(stream, &mut key)? {
-            return Err(WsReadError::Closed);
-        }
+        read_exact_with_deadline(reader, &mut key, shutdown, false)?;
         Some(key)
     } else {
         None
     };
 
-    let mut payload = vec![0u8; payload_len];
-    if payload_len > 0 && !read_exact_or_timeout(stream, &mut payload)? {
-        return Err(WsReadError::Closed);
+    // Read payload incrementally in 64 KiB chunks to prevent 16 MiB pre-allocation DoS.
+    let mut payload = Vec::with_capacity(payload_len.min(64 * 1024));
+    let mut remaining = payload_len;
+    let mut chunk = [0u8; 64 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk.len());
+        read_exact_with_deadline(reader, &mut chunk[..to_read], shutdown, false)?;
+        payload.extend_from_slice(&chunk[..to_read]);
+        remaining -= to_read;
     }
 
     if let Some(key) = mask_key {
@@ -1380,9 +1557,14 @@ mod tests {
         assert!(hs_str.contains("101 Switching Protocols"));
         assert!(hs_str.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 
+        let mut ws_reader = BufReader::new(ws.try_clone().unwrap());
+        let no_shutdown = AtomicBool::new(false);
+
         // Ping -> Pong
         write_masked_ws_frame(&mut ws, 0x9, b"ping42");
-        let pong = read_ws_frame(&mut ws).unwrap().unwrap();
+        let pong = read_ws_frame(&mut ws_reader, &no_shutdown, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(pong.opcode, 0xA);
         assert_eq!(pong.payload, b"ping42");
 
@@ -1392,7 +1574,9 @@ mod tests {
             0x1,
             br#"{"type":"render","frame":3,"overrides":{"speed":1.5}}"#,
         );
-        let reply = read_ws_frame(&mut ws).unwrap().unwrap();
+        let reply = read_ws_frame(&mut ws_reader, &no_shutdown, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(reply.opcode, 0x1);
         let reply_json: Value = serde_json::from_slice(&reply.payload).unwrap();
         assert_eq!(reply_json["type"], "frame");
@@ -1401,12 +1585,25 @@ mod tests {
 
         // Close handshake
         write_masked_ws_frame(&mut ws, 0x8, &1000u16.to_be_bytes());
-        let close_reply = read_ws_frame(&mut ws).unwrap().unwrap();
+        let close_reply = read_ws_frame(&mut ws_reader, &no_shutdown, false)
+            .unwrap()
+            .unwrap();
         assert_eq!(close_reply.opcode, 0x8);
 
+        drop(ws_reader);
         drop(ws);
         handle.shutdown();
         handle.join();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn preview_origin_guard_allows_local_and_rejects_cross_site() {
+        assert!(is_allowed_local_origin("http://127.0.0.1:7878"));
+        assert!(is_allowed_local_origin("http://localhost:3000"));
+        assert!(is_allowed_local_origin("http://[::1]:7878"));
+        assert!(!is_allowed_local_origin("https://evil.example"));
+        assert!(!is_allowed_local_origin("null"));
+        assert!(!is_allowed_local_origin(""));
     }
 }

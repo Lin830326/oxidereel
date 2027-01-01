@@ -4,8 +4,9 @@ use crate::audio::{self, LoudnessReport, TempFileGuard};
 use crate::engine::GpuEngine;
 use crate::timeline::FilmSpec;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
+use std::fs::OpenOptions;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -61,6 +62,88 @@ pub fn pick_frames_to_dir(
     Ok(results)
 }
 
+#[derive(Debug, Clone)]
+struct ShardProbeInfo {
+    codec: String,
+    width: u32,
+    height: u32,
+    frames: u64,
+}
+
+fn probe_shard_video(shard: &Path) -> Result<ShardProbeInfo, String> {
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-count_frames",
+            "-show_entries",
+            "stream=codec_name,width,height,nb_read_frames",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(shard)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("Failed to spawn ffprobe for shard '{}': {e}", shard.display()))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!(
+            "Corrupted or unreadable shard '{}': {}",
+            shard.display(),
+            if stderr.is_empty() {
+                format!("ffprobe exited with {}", out.status)
+            } else {
+                stderr
+            }
+        ));
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .ok_or_else(|| format!("Shard '{}' contains no readable video stream", shard.display()))?;
+    let parts: Vec<&str> = line.trim().split(',').collect();
+    if parts.len() < 4 {
+        return Err(format!(
+            "Unexpected ffprobe output for shard '{}': '{}'",
+            shard.display(),
+            line.trim()
+        ));
+    }
+    let codec = parts[0].trim().to_string();
+    let width = parts[1]
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid video width in shard '{}'", shard.display()))?;
+    let height = parts[2]
+        .trim()
+        .parse::<u32>()
+        .map_err(|_| format!("Invalid video height in shard '{}'", shard.display()))?;
+    let frames = parts[3]
+        .trim()
+        .parse::<u64>()
+        .map_err(|_| format!("Invalid frame count in shard '{}'", shard.display()))?;
+    if width == 0 || height == 0 || frames == 0 {
+        return Err(format!(
+            "Shard '{}' has empty video stream ({}x{}, {} frames)",
+            shard.display(),
+            width,
+            height,
+            frames
+        ));
+    }
+    Ok(ShardProbeInfo {
+        codec,
+        width,
+        height,
+        frames,
+    })
+}
+
 /// Concatenate pre-rendered video shards via FFmpeg stream copy, optionally muxing master audio once.
 pub fn merge_shards(
     shards: &[PathBuf],
@@ -71,30 +154,86 @@ pub fn merge_shards(
     if shards.is_empty() {
         return Err("merge requires at least one shard MP4 path".to_string());
     }
-    for shard in shards {
-        if !shard.exists() {
-            return Err(format!("Shard file not found: {}", shard.display()));
-        }
-    }
+
+    let t0 = Instant::now();
+    let cwd = std::env::current_dir()
+        .map_err(|e| format!("Failed to resolve current directory: {e}"))?;
 
     if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create output directory '{}': {e}", parent.display()))?;
     }
 
-    let t0 = Instant::now();
-    let cwd = std::env::current_dir()
-        .map_err(|e| format!("Failed to resolve current directory: {e}"))?;
+    let out_abs = if out_path.is_absolute() {
+        out_path.to_path_buf()
+    } else {
+        cwd.join(out_path)
+    };
+    let out_canonical = fs::canonicalize(&out_abs).ok().or_else(|| {
+        let parent = out_abs.parent()?;
+        let name = out_abs.file_name()?;
+        Some(fs::canonicalize(parent).ok()?.join(name))
+    });
 
     let mut concat_body = String::new();
+    let mut ref_probe: Option<ShardProbeInfo> = None;
+    let mut expected_total_frames: u64 = 0;
+
     for shard in shards {
+        let meta = fs::metadata(shard)
+            .map_err(|_| format!("Shard file not found: {}", shard.display()))?;
+        if !meta.is_file() {
+            return Err(format!("Shard path is not a regular file: {}", shard.display()));
+        }
+        if meta.len() == 0 {
+            return Err(format!("Shard file is empty (0 bytes): {}", shard.display()));
+        }
+
         let abs = if shard.is_absolute() {
             shard.to_path_buf()
         } else {
             cwd.join(shard)
         };
         let normalized = fs::canonicalize(&abs).unwrap_or(abs);
+        if let Some(ref out_c) = out_canonical {
+            if &normalized == out_c {
+                return Err(format!(
+                    "Output path '{}' cannot overwrite input shard in place",
+                    out_path.display()
+                ));
+            }
+        }
+
         let raw = normalized.to_string_lossy();
+        if raw.contains('\n') || raw.contains('\r') {
+            return Err(format!(
+                "Shard path contains illegal newline characters: {}",
+                shard.display()
+            ));
+        }
+
+        let probe = probe_shard_video(&normalized)?;
+        if let Some(ref first) = ref_probe {
+            if probe.codec != first.codec
+                || probe.width != first.width
+                || probe.height != first.height
+            {
+                return Err(format!(
+                    "Shard '{}' stream mismatch: got {} {}x{}, expected {} {}x{}",
+                    shard.display(),
+                    probe.codec,
+                    probe.width,
+                    probe.height,
+                    first.codec,
+                    first.width,
+                    first.height
+                ));
+            }
+        } else {
+            ref_probe = Some(probe.clone());
+        }
+        expected_total_frames = expected_total_frames.saturating_add(probe.frames);
+
         let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
         let forward = stripped.replace('\\', "/");
         let escaped = forward.replace('\'', r"'\''");
@@ -108,8 +247,15 @@ pub fn merge_shards(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let list_path = std::env::temp_dir().join(format!("oxidereel_concat_{pid}_{ts}_{seq}.txt"));
-    fs::write(&list_path, concat_body.as_bytes())
-        .map_err(|e| format!("Failed to write FFmpeg concat list '{}': {e}", list_path.display()))?;
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&list_path)
+            .map_err(|e| format!("Failed to create FFmpeg concat list '{}': {e}", list_path.display()))?;
+        f.write_all(concat_body.as_bytes())
+            .map_err(|e| format!("Failed to write FFmpeg concat list '{}': {e}", list_path.display()))?;
+    }
     let _list_guard = TempFileGuard::from_path(list_path.clone());
 
     let mut _temp_wav_guard: Option<TempFileGuard> = None;
@@ -134,12 +280,23 @@ pub fn merge_shards(
         }
     }
 
+    let out_parent = out_abs
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let tmp_out = out_parent.join(format!(".oxidereel_merge_{pid}_{ts}_{seq}.mp4"));
+    let _tmp_out_guard = TempFileGuard::from_path(tmp_out.clone());
+
     let mut cmd = Command::new("ffmpeg");
-    cmd.args(["-y", "-f", "concat", "-safe", "0", "-i"])
+    cmd.args(["-y", "-xerror", "-f", "concat", "-safe", "0", "-i"])
         .arg(&list_path);
     if let Some(ref a_path) = audio_input_path {
         cmd.arg("-i").arg(a_path);
         cmd.args([
+            "-map",
+            "0:v:0",
+            "-map",
+            "1:a:0",
             "-c:v",
             "copy",
             "-c:a",
@@ -151,11 +308,30 @@ pub fn merge_shards(
             "+faststart",
         ]);
     } else {
-        cmd.args(["-c", "copy", "-movflags", "+faststart"]);
+        cmd.args(["-map", "0:v:0", "-c:v", "copy", "-movflags", "+faststart"]);
     }
-    cmd.arg(out_path).stdin(Stdio::null()).stdout(Stdio::null());
+    cmd.arg(&tmp_out).stdin(Stdio::null()).stdout(Stdio::null());
 
     audio::run_ffmpeg_with_stderr_tail(&mut cmd, "merge shards")?;
+
+    let merged_probe = probe_shard_video(&tmp_out)?;
+    if audio_input_path.is_none() && merged_probe.frames != expected_total_frames {
+        return Err(format!(
+            "Merged video frame count mismatch: expected {} frames across {} shards, got {}",
+            expected_total_frames,
+            shards.len(),
+            merged_probe.frames
+        ));
+    }
+
+    if out_path.exists() {
+        let _ = fs::remove_file(out_path);
+    }
+    fs::rename(&tmp_out, out_path).or_else(|_| {
+        fs::copy(&tmp_out, out_path)?;
+        let _ = fs::remove_file(&tmp_out);
+        Ok::<(), io::Error>(())
+    }).map_err(|e| format!("Failed to move merged output to '{}': {e}", out_path.display()))?;
 
     Ok(MergeSummary {
         shard_count: shards.len(),
@@ -198,37 +374,232 @@ pub fn measure_input_loudness(
 // Stdio JSON-RPC 2.0 MCP Server
 // ---------------------------------------------------------------------------
 
-pub type EngineCache = HashMap<(u32, u32, bool), GpuEngine>;
+const DEFAULT_MAX_ENGINE_CACHE: usize = 4;
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
 
-/// Lightweight stdio JSON-RPC 2.0 MCP server with persistent GPU engine caching.
+/// Bounded LRU cache of `GpuEngine` instances keyed by `(width, height, force_fallback)`.
+pub struct EngineCache {
+    map: HashMap<(u32, u32, bool), GpuEngine>,
+    order: VecDeque<(u32, u32, bool)>,
+    max_entries: usize,
+}
+
+impl Default for EngineCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineCache {
+    pub fn new() -> Self {
+        let cap = std::env::var("OXIDEREEL_MCP_CACHE_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_MAX_ENGINE_CACHE);
+        Self::with_capacity(cap)
+    }
+
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
+    fn touch(&mut self, key: (u32, u32, bool)) {
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(key);
+    }
+
+    pub fn get_or_init(
+        &mut self,
+        width: u32,
+        height: u32,
+        force_fallback: bool,
+    ) -> Result<&mut GpuEngine, String> {
+        let key = (width, height, force_fallback);
+        if !self.map.contains_key(&key) {
+            while self.map.len() >= self.max_entries {
+                if let Some(evict) = self.order.pop_front() {
+                    self.map.remove(&evict);
+                } else {
+                    break;
+                }
+            }
+            let eng = GpuEngine::new_with_options(width, height, force_fallback)?;
+            self.map.insert(key, eng);
+        }
+        self.touch(key);
+        Ok(self.map.get_mut(&key).expect("engine inserted into cache"))
+    }
+}
+
+fn read_bounded_line<R: BufRead>(reader: &mut R, max_bytes: usize) -> io::Result<Option<Result<String, String>>> {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if buf.is_empty() && !overflow {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = avail.iter().position(|&b| b == b'\n') {
+            if !overflow && buf.len() + nl <= max_bytes {
+                buf.extend_from_slice(&avail[..nl]);
+            } else {
+                overflow = true;
+            }
+            reader.consume(nl + 1);
+            break;
+        } else {
+            let len = avail.len();
+            if !overflow && buf.len() + len <= max_bytes {
+                buf.extend_from_slice(avail);
+            } else {
+                overflow = true;
+            }
+            reader.consume(len);
+        }
+    }
+    if overflow {
+        return Ok(Some(Err(format!(
+            "Request line exceeds maximum size ({max_bytes} bytes)"
+        ))));
+    }
+    if buf.last() == Some(&b'\r') {
+        buf.pop();
+    }
+    match String::from_utf8(buf) {
+        Ok(s) => Ok(Some(Ok(s))),
+        Err(_) => Ok(Some(Err("Invalid UTF-8 in JSON-RPC request".to_string()))),
+    }
+}
+
+/// Lightweight stdio JSON-RPC 2.0 MCP server with bounded LRU GPU engine caching.
 pub fn run_mcp_stdio() {
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let mut stdout = io::stdout();
-    let mut engine_cache: EngineCache = HashMap::new();
+    let mut engine_cache = EngineCache::new();
 
-    for line in stdin.lock().lines().map_while(Result::ok) {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(resp) = process_jsonrpc_line(trimmed, &mut engine_cache) {
-            let _ = writeln!(stdout, "{}", resp);
-            let _ = stdout.flush();
+    while let Ok(Some(line_res)) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES) {
+        let resp = match line_res {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                process_jsonrpc_line(trimmed, &mut engine_cache)
+            }
+            Err(msg) => Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": msg }
+            })),
+        };
+        if let Some(resp) = resp {
+            if writeln!(stdout, "{}", resp).is_err() || stdout.flush().is_err() {
+                break;
+            }
         }
     }
 }
 
 pub fn process_jsonrpc_line(trimmed: &str, engine_cache: &mut EngineCache) -> Option<Value> {
-    let req: Value = serde_json::from_str(trimmed).ok()?;
-    let id_opt = req.get("id").filter(|v| !v.is_null()).cloned();
-    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let parsed: Value = match serde_json::from_str(trimmed) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {e}") }
+            }));
+        }
+    };
+
+    if let Some(arr) = parsed.as_array() {
+        if arr.is_empty() {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: empty batch" }
+            }));
+        }
+        let responses: Vec<Value> = arr
+            .iter()
+            .filter_map(|item| process_single_jsonrpc(item, engine_cache))
+            .collect();
+        return if responses.is_empty() {
+            None
+        } else {
+            Some(Value::Array(responses))
+        };
+    }
+
+    process_single_jsonrpc(&parsed, engine_cache)
+}
+
+fn process_single_jsonrpc(req: &Value, engine_cache: &mut EngineCache) -> Option<Value> {
+    let obj = match req.as_object() {
+        Some(o) => o,
+        None => {
+            return Some(json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32600, "message": "Invalid Request: expected JSON object" }
+            }));
+        }
+    };
+
+    // Distinguish omitted "id" (JSON-RPC Notification -> never reply) from explicit "id" (including null).
+    let has_id = obj.contains_key("id");
+    let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
+
+    let method = match obj.get("method").and_then(|m| m.as_str()) {
+        Some(m) if !m.is_empty() => m,
+        _ => {
+            return if has_id {
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id_val,
+                    "error": { "code": -32600, "message": "Invalid Request: missing string 'method'" }
+                }))
+            } else {
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32600, "message": "Invalid Request: missing string 'method'" }
+                }))
+            };
+        }
+    };
+
+    if method == "notifications/initialized" || (method.starts_with("notifications/") && !has_id) {
+        return None;
+    }
 
     match method {
         "initialize" => {
-            let id = id_opt.unwrap_or(Value::Null);
+            if !has_id {
+                return None;
+            }
             Some(json!({
                 "jsonrpc": "2.0",
-                "id": id,
+                "id": id_val,
                 "result": {
                     "protocolVersion": "2024-11-05",
                     "capabilities": { "tools": {} },
@@ -239,45 +610,51 @@ pub fn process_jsonrpc_line(trimmed: &str, engine_cache: &mut EngineCache) -> Op
                 }
             }))
         }
-        "ping" => id_opt.map(|id| {
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": {}
-            })
-        }),
-        "notifications/initialized" => None,
-        m if m.starts_with("notifications/") && id_opt.is_none() => None,
-        "tools/list" => {
-            let id = id_opt.unwrap_or(Value::Null);
+        "ping" => {
+            if !has_id {
+                return None;
+            }
             Some(json!({
                 "jsonrpc": "2.0",
-                "id": id,
+                "id": id_val,
+                "result": {}
+            }))
+        }
+        "tools/list" => {
+            if !has_id {
+                return None;
+            }
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id_val,
                 "result": { "tools": tool_definitions() }
             }))
         }
         "tools/call" => {
-            let id = id_opt.unwrap_or(Value::Null);
             let name = req
                 .pointer("/params/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            let args = req
-                .pointer("/params/arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match req.pointer("/params/arguments") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => json!({}),
+            };
 
-            match handle_tool_call(name, &args, engine_cache) {
+            let res = handle_tool_call(name, &args, engine_cache);
+            if !has_id {
+                return None;
+            }
+            match res {
                 Ok(out) => Some(json!({
                     "jsonrpc": "2.0",
-                    "id": id,
+                    "id": id_val,
                     "result": {
                         "content": [{ "type": "text", "text": out.to_string() }]
                     }
                 })),
                 Err(err) => Some(json!({
                     "jsonrpc": "2.0",
-                    "id": id,
+                    "id": id_val,
                     "result": {
                         "isError": true,
                         "content": [{
@@ -288,16 +665,19 @@ pub fn process_jsonrpc_line(trimmed: &str, engine_cache: &mut EngineCache) -> Op
                 })),
             }
         }
-        other => id_opt.map(|id| {
-            json!({
+        other => {
+            if !has_id {
+                return None;
+            }
+            Some(json!({
                 "jsonrpc": "2.0",
-                "id": id,
+                "id": id_val,
                 "error": {
                     "code": -32601,
                     "message": format!("Method not found: {other}")
                 }
-            })
-        }),
+            }))
+        }
     }
 }
 
@@ -652,12 +1032,7 @@ fn get_or_init_engine(
     height: u32,
     force_fallback: bool,
 ) -> Result<&mut GpuEngine, String> {
-    let key = (width, height, force_fallback);
-    if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
-        let eng = GpuEngine::new_with_options(width, height, force_fallback)?;
-        e.insert(eng);
-    }
-    Ok(cache.get_mut(&key).expect("engine inserted into cache"))
+    cache.get_or_init(width, height, force_fallback)
 }
 
 fn load_spec_with_overrides(
@@ -853,5 +1228,69 @@ mod tests {
         assert_eq!(s.len(), 12);
         assert_eq!(s[0], 0);
         assert_eq!(*s.last().unwrap(), 368);
+    }
+
+    #[test]
+    fn jsonrpc_parse_error_notifications_and_batch_compliance() {
+        let mut cache = EngineCache::with_capacity(2);
+
+        // Malformed JSON -> -32700 Parse error
+        let bad = process_jsonrpc_line("{not valid json", &mut cache)
+            .expect("parse error must return -32700");
+        assert_eq!(bad["error"]["code"], -32700);
+
+        // Omitted id on tools/list or initialize is a Notification -> no reply
+        assert!(
+            process_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"tools/list"}"#, &mut cache)
+                .is_none()
+        );
+        assert!(
+            process_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"initialize"}"#, &mut cache)
+                .is_none()
+        );
+
+        // Batch request returns array of responses only for items with id
+        let batch = process_jsonrpc_line(
+            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"bogus"}]"#,
+            &mut cache,
+        )
+        .expect("batch response");
+        let arr = batch.as_array().expect("batch array");
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[0]["id"], 1);
+        assert_eq!(arr[1]["id"], 2);
+        assert_eq!(arr[1]["error"]["code"], -32601);
+
+        // Explicit arguments: null must not crash tool call
+        let null_args = process_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"oxidereel_validate","arguments":null}}"#,
+            &mut cache,
+        )
+        .expect("null arguments response");
+        assert_eq!(null_args["result"]["isError"], true);
+    }
+
+    #[test]
+    fn merge_shards_rejects_corrupted_and_inplace_overwrite() {
+        let tmp = std::env::temp_dir().join(format!("oxidereel_merge_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let bad_shard = tmp.join("corrupted.mp4");
+        fs::write(&bad_shard, b"\x00\x00\x00\x18ftypisom\x00\x00\x00\x00").unwrap();
+        let out_mp4 = tmp.join("merged.mp4");
+
+        // Corrupted shard must return Err, never silent exit 0.
+        let err = merge_shards(std::slice::from_ref(&bad_shard), &out_mp4, None, &[])
+            .expect_err("corrupted shard must fail");
+        assert!(err.contains("Corrupted") || err.contains("unreadable") || err.contains("video"));
+        assert!(!out_mp4.exists());
+
+        // In-place overwrite must be rejected before probing/truncation.
+        let inplace_err = merge_shards(std::slice::from_ref(&bad_shard), &bad_shard, None, &[])
+            .expect_err("in-place overwrite must fail");
+        assert!(inplace_err.contains("overwrite input shard"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
