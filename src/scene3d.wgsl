@@ -111,6 +111,17 @@ fn eval_pbr_ambient(n: vec3<f32>, albedo: vec3<f32>, metallic: f32, emissive: ve
 @group(0) @binding(1) var<storage, read> mesh_materials: array<PbrMaterialGpu>;
 @group(0) @binding(2) var<storage, read> mesh_lights: array<LightGpu>;
 
+struct InstanceGpu {
+    model: mat4x4<f32>,
+    normal_mat: mat4x4<f32>,
+    mat_idx: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+};
+
+@group(0) @binding(3) var<storage, read> mesh_instances: array<InstanceGpu>;
+
 struct MeshVertIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
@@ -127,12 +138,21 @@ struct MeshVertOut {
 
 @vertex
 fn vs_mesh(vin: MeshVertIn, @builtin(instance_index) inst: u32) -> MeshVertOut {
+    let inst_data = mesh_instances[inst];
+    let wp = inst_data.model * vec4<f32>(vin.position, 1.0);
+    let nmat = mat3x3<f32>(
+        inst_data.normal_mat[0].xyz,
+        inst_data.normal_mat[1].xyz,
+        inst_data.normal_mat[2].xyz,
+    );
+    let wn = nmat * vin.normal;
+    let wn_len = length(wn);
     var out: MeshVertOut;
-    out.clip_pos = mesh_scene.view_proj * vec4<f32>(vin.position, 1.0);
-    out.world_pos = vin.position;
-    out.world_normal = vin.normal;
+    out.clip_pos = mesh_scene.view_proj * wp;
+    out.world_pos = wp.xyz;
+    out.world_normal = select(vec3<f32>(0.0, 1.0, 0.0), wn / wn_len, wn_len > 1e-7);
     out.uv = vin.uv;
-    out.mat_idx = inst;
+    out.mat_idx = inst_data.mat_idx;
     return out;
 }
 
