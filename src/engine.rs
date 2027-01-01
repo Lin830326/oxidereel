@@ -15,12 +15,13 @@ use crate::vector;
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
 use bytemuck::{Pod, Zeroable};
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
@@ -132,6 +133,65 @@ struct Scene3dGpuState {
     sdf_bgl: wgpu::BindGroupLayout,
 }
 
+const MAX_RASTER_CACHE_ENTRIES: usize = 32;
+const MAX_RASTER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+struct BoundedRasterCache {
+    map: HashMap<u64, RgbaBuffer>,
+    order: VecDeque<u64>,
+    max_entries: usize,
+    max_bytes: usize,
+    current_bytes: usize,
+}
+
+impl BoundedRasterCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1024 * 1024),
+            current_bytes: 0,
+        }
+    }
+
+    fn get(&mut self, key: u64) -> Option<&RgbaBuffer> {
+        if self.map.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+                self.order.push_back(key);
+            }
+            self.map.get(&key)
+        } else {
+            None
+        }
+    }
+
+    fn insert(&mut self, key: u64, buf: RgbaBuffer) {
+        if let Some(old) = self.map.remove(&key) {
+            self.current_bytes = self.current_bytes.saturating_sub(old.byte_len());
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        }
+        let bytes = buf.byte_len();
+        while self.map.len() >= self.max_entries
+            || (self.current_bytes + bytes > self.max_bytes && !self.map.is_empty())
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(removed) = self.map.remove(&oldest) {
+                    self.current_bytes = self.current_bytes.saturating_sub(removed.byte_len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.current_bytes += bytes;
+        self.map.insert(key, buf);
+        self.order.push_back(key);
+    }
+}
+
 pub struct GpuEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -154,11 +214,11 @@ pub struct GpuEngine {
     gpu_name: String,
     default_font_bytes: Vec<u8>,
     font_cache: HashMap<PathBuf, Vec<u8>>,
-    cjk_fallback_fonts: Vec<Vec<u8>>,
+    cjk_fallback_fonts: Option<Arc<Vec<Vec<u8>>>>,
     code_font_cache: HashMap<Option<PathBuf>, MonospaceFontSet>,
     media_cache: MediaCache,
     subtitle_cache: HashMap<u64, Vec<SubtitleCue>>,
-    layer_raster_cache: HashMap<u64, RgbaBuffer>,
+    layer_raster_cache: BoundedRasterCache,
     overlay_cpu: Vec<u8>,
     last_overlay_sig: OverlaySig,
     layer_a_cpu: Vec<u8>,
@@ -424,7 +484,6 @@ impl GpuEngine {
         let scene3d_gpu = create_scene3d_pipelines(&device);
 
         let default_font_bytes = load_system_font()?;
-        let cjk_fallback_fonts = load_cjk_fallback_fonts();
 
         let overlay_cpu = vec![0u8; byte_len as usize];
         queue.write_buffer(&overlay_buf, 0, &overlay_cpu);
@@ -456,11 +515,14 @@ impl GpuEngine {
             gpu_name,
             default_font_bytes,
             font_cache: HashMap::new(),
-            cjk_fallback_fonts,
+            cjk_fallback_fonts: None,
             code_font_cache: HashMap::new(),
             media_cache: MediaCache::default(),
             subtitle_cache: HashMap::new(),
-            layer_raster_cache: HashMap::new(),
+            layer_raster_cache: BoundedRasterCache::new(
+                MAX_RASTER_CACHE_ENTRIES,
+                MAX_RASTER_CACHE_BYTES,
+            ),
             overlay_cpu,
             last_overlay_sig: OverlaySig::Uninitialized,
             layer_a_cpu: Vec::new(),
@@ -678,13 +740,28 @@ impl GpuEngine {
             return Ok(());
         }
 
+        let needs_cjk = active_overlays
+            .iter()
+            .any(|(ov, _)| !ov.text.is_ascii())
+            || active_cues
+                .iter()
+                .any(|ac| !ac.cue.text.is_ascii());
+        if needs_cjk && self.cjk_fallback_fonts.is_none() {
+            self.cjk_fallback_fonts = Some(Arc::new(load_cjk_fallback_fonts()));
+        }
+
         let default_font = FontRef::try_from_slice_and_index(&self.default_font_bytes, 0)
             .map_err(|e| format!("Default font parse failed: {e}"))?;
         let fallback_refs: Vec<FontRef<'_>> = self
             .cjk_fallback_fonts
-            .iter()
-            .filter_map(|b| FontRef::try_from_slice_and_index(b, 0).ok())
-            .collect();
+            .as_deref()
+            .map(|fonts| {
+                fonts
+                    .iter()
+                    .filter_map(|b| FontRef::try_from_slice_and_index(b, 0).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let film_font_ref: Option<FontRef<'_>> = match spec.font_path {
             Some(ref fp) => {
@@ -965,7 +1042,7 @@ impl GpuEngine {
         beat_pulse: f32,
     ) -> Result<Vec<u8>, String> {
         let px_count = (self.width as usize) * (self.height as usize);
-        let mut out_rgba = vec![0u8; px_count * 4];
+        let mut out_rgba: Vec<u8> = Vec::new();
         let evaluated = self.prepare_layer_hierarchy(scene, local_t, beat_pulse);
         let draw_order = sorted_drawable_indices(scene, &evaluated);
 
@@ -1008,14 +1085,21 @@ impl GpuEngine {
                 && xformed.width == self.width
                 && xformed.height == self.height
             {
-                out_rgba.copy_from_slice(&xformed.data);
+                // Move full-frame layer buffer directly without allocating + copying!
+                out_rgba = xformed.data;
                 canvas_empty = false;
             } else {
+                if canvas_empty {
+                    out_rgba.resize(px_count * 4, 0);
+                }
                 blend_transformed_normal_rgba(&mut out_rgba, self.width, self.height, &xformed);
                 canvas_empty = false;
             }
         }
 
+        if out_rgba.is_empty() {
+            out_rgba.resize(px_count * 4, 0);
+        }
         Ok(out_rgba)
     }
 
@@ -1278,7 +1362,7 @@ impl GpuEngine {
                 padding.to_bits().hash(&mut hasher);
                 ((scroll * 2.0).round() as i32).hash(&mut hasher);
                 let cache_key = hasher.finish();
-                if let Some(hit) = self.layer_raster_cache.get(&cache_key) {
+                if let Some(hit) = self.layer_raster_cache.get(cache_key) {
                     hit.clone()
                 } else {
                     let fonts = self
@@ -1302,9 +1386,6 @@ impl GpuEngine {
                         scroll_y: scroll,
                     };
                     let rendered = code_card::render_code_card_with_fonts(&card_spec, lw, lh, fonts)?;
-                    if self.layer_raster_cache.len() >= 32 {
-                        self.layer_raster_cache.clear();
-                    }
                     self.layer_raster_cache.insert(cache_key, rendered.clone());
                     rendered
                 }
@@ -1318,13 +1399,10 @@ impl GpuEngine {
                     s.hash(&mut hasher);
                 }
                 let cache_key = hasher.finish();
-                if let Some(hit) = self.layer_raster_cache.get(&cache_key) {
+                if let Some(hit) = self.layer_raster_cache.get(cache_key) {
                     hit.clone()
                 } else {
                     let rendered = vector::render_vector_paths(paths, lw, lh)?;
-                    if self.layer_raster_cache.len() >= 32 {
-                        self.layer_raster_cache.clear();
-                    }
                     self.layer_raster_cache.insert(cache_key, rendered.clone());
                     rendered
                 }
@@ -1360,7 +1438,7 @@ impl GpuEngine {
         }
 
         Ok(warp_layer_affine(
-            &buf,
+            buf,
             &ev.world_mat,
             ev.world_opacity,
             self.width,
@@ -1851,6 +1929,21 @@ impl GpuEngine {
             ));
         }
 
+        let prev_streaming = self.media_cache.streaming_mode();
+        self.media_cache.set_streaming_mode(true);
+        let result = self.render_mp4_range_inner(spec, start_frame, end_frame, out_mp4, include_audio);
+        self.media_cache.set_streaming_mode(prev_streaming);
+        result
+    }
+
+    fn render_mp4_range_inner(
+        &mut self,
+        spec: &FilmSpec,
+        start_frame: u32,
+        end_frame: u32,
+        out_mp4: &Path,
+        include_audio: bool,
+    ) -> Result<(u32, f64), String> {
         let mut _temp_wav_guard: Option<TempWavGuard> = None;
         let mut audio_input_path: Option<PathBuf> = None;
 
@@ -1900,6 +1993,10 @@ impl GpuEngine {
             "veryfast",
             "-crf",
             "20",
+            "-threads",
+            "6",
+            "-x264-params",
+            "rc-lookahead=12:threads=6",
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -1919,8 +2016,8 @@ impl GpuEngine {
         let mut stdin = child.stdin.take().ok_or("Failed to open ffmpeg stdin")?;
         let stderr_handle = audio::spawn_stderr_tail_reader(child.stderr.take());
 
-        // Decouple GPU frame production from FFmpeg pipe I/O with a bounded 4-frame ring channel
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(4);
+        // Decouple GPU frame production from FFmpeg pipe I/O with a bounded 2-frame ring channel
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(2);
         let writer_handle = std::thread::spawn(move || -> Result<(), String> {
             for (idx, frame_bytes) in rx.into_iter().enumerate() {
                 stdin
@@ -2021,11 +2118,16 @@ impl GpuEngine {
         let font_bytes = self.default_font_bytes.clone();
         let font = FontRef::try_from_slice_and_index(&font_bytes, 0)
             .map_err(|e| format!("Contact sheet font error: {e}"))?;
-        let fallback_bytes = self.cjk_fallback_fonts.clone();
-        let fallback_refs: Vec<FontRef<'_>> = fallback_bytes
-            .iter()
-            .filter_map(|b| FontRef::try_from_slice_and_index(b, 0).ok())
-            .collect();
+        let fallback_arc = self.cjk_fallback_fonts.as_ref().map(Arc::clone);
+        let fallback_refs: Vec<FontRef<'_>> = fallback_arc
+            .as_deref()
+            .map(|fonts| {
+                fonts
+                    .iter()
+                    .filter_map(|b| FontRef::try_from_slice_and_index(b, 0).ok())
+                    .collect()
+            })
+            .unwrap_or_default();
 
         for (i, &f_idx) in frame_indices.iter().enumerate() {
             let rgba = self.render_frame_rgba_checked(spec, f_idx)?;
@@ -3495,7 +3597,7 @@ fn apply_border_radius(buf: &mut RgbaBuffer, radius: f32) {
 }
 
 fn warp_layer_affine(
-    src: &RgbaBuffer,
+    src: RgbaBuffer,
     world_mat: &Mat3,
     opacity: f32,
     canvas_w: u32,
@@ -3549,14 +3651,14 @@ fn warp_layer_affine(
         let src_y0 = (dst_y0 - oy) as usize;
         let full_opacity = opacity >= 0.999;
 
-        // Exact full-frame fast copy
+        // Exact full-frame zero-copy move (avoids 8.3 MB/33.2 MB clone per frame!)
         if full_opacity && src_x0 == 0 && src_y0 == 0 && roi_w == src.width && roi_h == src.height {
             return TransformedLayer {
                 x0: dst_x0 as u32,
                 y0: dst_y0 as u32,
                 width: roi_w,
                 height: roi_h,
-                data: src.data.clone(),
+                data: src.data,
             };
         }
 
@@ -3630,7 +3732,7 @@ fn warp_layer_affine(
             if lx < 0.0 || lx >= sw || ly < 0.0 || ly >= sh {
                 continue;
             }
-            let sampled = sample_bilinear_premul(src, lx - 0.5, ly - 0.5);
+            let sampled = sample_bilinear_premul(&src, lx - 0.5, ly - 0.5);
             if sampled[3] == 0 {
                 continue;
             }

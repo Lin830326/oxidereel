@@ -5,8 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::thread;
+use std::process::{Child, ChildStdout, Command, Stdio};
+use std::thread::{self, JoinHandle};
 
 /// Straight 8-bit RGBA pixel buffer (`data.len() == width * height * 4`).
 ///
@@ -287,11 +287,10 @@ pub fn sample_transformed(
         progress,
     );
 
-    let mut out = RgbaBuffer::new(dst_w, dst_h);
     let [u0, v0, u1, v1] = tf.src_uv;
     let [dx0, dy0, dx1, dy1] = tf.dst_rect;
 
-    // Fast path: 1:1 identity copy (zero float resampling overhead on full-frame plates)
+    // Fast path BEFORE allocating `out`: 1:1 identity copy (zero throwaway full-frame allocation!)
     if src.width == dst_w
         && src.height == dst_h
         && u0.abs() < 1e-5
@@ -305,6 +304,8 @@ pub fn sample_transformed(
     {
         return src.clone();
     }
+
+    let mut out = RgbaBuffer::new(dst_w, dst_h);
 
     let x_start = (dx0 * dst_w as f32).floor().max(0.0) as u32;
     let y_start = (dy0 * dst_h as f32).floor().max(0.0) as u32;
@@ -366,12 +367,22 @@ pub fn decode_png(path: &Path) -> Result<RgbaBuffer, String> {
         .next_frame(&mut raw)
         .map_err(|e| format!("Failed to decode PNG '{}': {}", path.display(), e))?;
 
-    let bytes = &raw[..info.buffer_size()];
+    let buf_size = info.buffer_size();
     let px_count = (info.width as usize)
         .checked_mul(info.height as usize)
         .ok_or_else(|| format!("PNG dimensions overflow in '{}'", path.display()))?;
+    let expected_rgba_bytes = px_count
+        .checked_mul(4)
+        .ok_or_else(|| format!("PNG RGBA byte size overflow in '{}'", path.display()))?;
 
-    let mut rgba = Vec::with_capacity(px_count * 4);
+    // Zero-copy fast path for standard 8-bit RGBA PNGs: move `raw` directly without cloning!
+    if matches!(info.color_type, png::ColorType::Rgba) && buf_size == expected_rgba_bytes {
+        raw.truncate(buf_size);
+        return RgbaBuffer::from_raw(info.width, info.height, raw);
+    }
+
+    let bytes = &raw[..buf_size];
+    let mut rgba = Vec::with_capacity(expected_rgba_bytes);
     match info.color_type {
         png::ColorType::Rgba => {
             if bytes.len() == px_count * 8 {
@@ -479,14 +490,39 @@ pub fn probe_video(path: &Path) -> Result<VideoProbeInfo, String> {
         .find(|s| s.get("codec_type").and_then(|v| v.as_str()) == Some("video"))
         .ok_or_else(|| format!("No video stream found in '{}'", path.display()))?;
 
-    let width = video_stream
+    let mut width = video_stream
         .get("width")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
-    let height = video_stream
+    let mut height = video_stream
         .get("height")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
+
+    // Respect display matrix / rotate metadata because FFmpeg auto-rotates decoded rawvideo frames.
+    let mut rot_deg: i64 = video_stream
+        .get("tags")
+        .and_then(|t| t.get("rotate"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0);
+    if rot_deg == 0 {
+        if let Some(side_list) = video_stream.get("side_data_list").and_then(|v| v.as_array()) {
+            for sd in side_list {
+                if let Some(r) = sd.get("rotation").and_then(|v| v.as_i64()) {
+                    rot_deg = r;
+                    break;
+                }
+                if let Some(r) = sd.get("rotation").and_then(|v| v.as_f64()) {
+                    rot_deg = r.round() as i64;
+                    break;
+                }
+            }
+        }
+    }
+    if (rot_deg.abs() % 180) == 90 {
+        std::mem::swap(&mut width, &mut height);
+    }
 
     if width == 0 || height == 0 {
         return Err(format!(
@@ -583,7 +619,7 @@ pub fn compute_video_source_time(
     } else {
         let clamped = (start + elapsed).min(end);
         if duration_sec > 0.0 && clamped >= duration_sec {
-            (duration_sec - 0.01).max(0.0)
+            (duration_sec - 0.001).max(0.0)
         } else {
             clamped
         }
@@ -782,16 +818,159 @@ pub fn resolve_sequence_index(
     }
 }
 
-/// Bounded media cache for static images, video probe metadata, and decoded video/sequence frames.
+/// Persistent streaming `ffmpeg` video decoder avoiding per-frame subprocess spawns.
+struct VideoStreamDecoder {
+    path: PathBuf,
+    width: u32,
+    height: u32,
+    next_frame_idx: u64,
+    last_frame: Option<RgbaBuffer>,
+    scratch: Vec<u8>,
+    child: Child,
+    stdout: BufReader<ChildStdout>,
+    _stderr_thread: Option<JoinHandle<Vec<u8>>>,
+}
+
+impl std::fmt::Debug for VideoStreamDecoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoStreamDecoder")
+            .field("path", &self.path)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("next_frame_idx", &self.next_frame_idx)
+            .finish()
+    }
+}
+
+impl Drop for VideoStreamDecoder {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl VideoStreamDecoder {
+    fn spawn(path: &Path, probe: VideoProbeInfo, start_frame_idx: u64) -> Result<Self, String> {
+        let fps = probe.fps.max(1.0);
+        let start_t = (start_frame_idx as f64) / (fps as f64);
+        let ts = format!("{start_t:.6}");
+        let fps_str = format!("{fps:.6}");
+        let mut cmd = Command::new("ffmpeg");
+        cmd.args(["-v", "error"]);
+        if start_frame_idx > 0 {
+            cmd.args(["-ss", &ts]);
+        }
+        cmd.arg("-i")
+            .arg(path)
+            .args([
+                "-vf",
+                &format!("fps={fps_str}"),
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "rgba",
+                "-",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn streaming ffmpeg decoder: {e}"))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("Missing streaming ffmpeg stdout pipe")?;
+        let stderr_thread = child.stderr.take().map(|mut stderr| {
+            thread::spawn(move || {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while let Ok(n) = stderr.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if buf.len() > 16384 {
+                        let excess = buf.len() - 8192;
+                        buf.drain(..excess);
+                    }
+                }
+                buf
+            })
+        });
+        let frame_bytes = (probe.width as usize)
+            .checked_mul(probe.height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("Video frame byte size overflow")?;
+
+        Ok(Self {
+            path: path.to_path_buf(),
+            width: probe.width,
+            height: probe.height,
+            next_frame_idx: start_frame_idx,
+            last_frame: None,
+            scratch: vec![0u8; frame_bytes],
+            child,
+            stdout: BufReader::with_capacity(frame_bytes.min(4 * 1024 * 1024), stdout),
+            _stderr_thread: stderr_thread,
+        })
+    }
+
+    fn read_next_into_scratch(&mut self) -> Result<bool, String> {
+        let mut offset = 0usize;
+        while offset < self.scratch.len() {
+            match self.stdout.read(&mut self.scratch[offset..]) {
+                Ok(0) => return Ok(false), // clean EOF
+                Ok(n) => offset += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(format!("Streaming ffmpeg read error: {e}")),
+            }
+        }
+        self.next_frame_idx = self.next_frame_idx.saturating_add(1);
+        Ok(true)
+    }
+
+    /// Advance stream to `target_frame_idx` (must be >= `self.next_frame_idx`) and return decoded RGBA.
+    fn read_frame(&mut self, target_frame_idx: u64) -> Result<Option<RgbaBuffer>, String> {
+        while self.next_frame_idx <= target_frame_idx {
+            let got = self.read_next_into_scratch()?;
+            if !got {
+                // Reached EOF near clip end: repeat last valid frame if available.
+                return Ok(self.last_frame.clone());
+            }
+            if self.next_frame_idx - 1 == target_frame_idx {
+                let buf = RgbaBuffer::from_raw(self.width, self.height, self.scratch.clone())?;
+                self.last_frame = Some(buf.clone());
+                return Ok(Some(buf));
+            }
+        }
+        Ok(self.last_frame.clone())
+    }
+}
+
+const DEFAULT_MAX_STATIC_ENTRIES: usize = 16;
+const DEFAULT_MAX_STATIC_BYTES: usize = 64 * 1024 * 1024;
+const MAX_VIDEO_STREAMS: usize = 4;
+
+/// Bounded media cache for static images, video probe metadata, streaming video decoders,
+/// and decoded video/sequence frames.
 #[derive(Debug)]
 pub struct MediaCache {
     static_images: HashMap<PathBuf, RgbaBuffer>,
+    static_order: VecDeque<PathBuf>,
+    max_static_entries: usize,
+    max_static_bytes: usize,
+    current_static_bytes: usize,
     probes: HashMap<PathBuf, VideoProbeInfo>,
     frames: HashMap<(PathBuf, u64), RgbaBuffer>,
     frame_order: VecDeque<(PathBuf, u64)>,
     max_frame_entries: usize,
     max_frame_bytes: usize,
     current_frame_bytes: usize,
+    streaming_mode: bool,
+    video_streams: HashMap<PathBuf, VideoStreamDecoder>,
+    video_stream_order: VecDeque<PathBuf>,
 }
 
 impl Default for MediaCache {
@@ -805,27 +984,85 @@ impl MediaCache {
     pub fn new(max_frame_entries: usize, max_frame_bytes: usize) -> Self {
         Self {
             static_images: HashMap::new(),
+            static_order: VecDeque::new(),
+            max_static_entries: DEFAULT_MAX_STATIC_ENTRIES,
+            max_static_bytes: DEFAULT_MAX_STATIC_BYTES,
+            current_static_bytes: 0,
             probes: HashMap::new(),
             frames: HashMap::new(),
             frame_order: VecDeque::new(),
             max_frame_entries: max_frame_entries.max(1),
             max_frame_bytes: max_frame_bytes.max(1024 * 1024),
             current_frame_bytes: 0,
+            streaming_mode: false,
+            video_streams: HashMap::new(),
+            video_stream_order: VecDeque::new(),
         }
+    }
+
+    /// Enable or disable sequential streaming mode (caps sequence/video frame cache to 1 slot
+    /// so full-timeline renders stay under <300 MB RAM).
+    pub fn set_streaming_mode(&mut self, enabled: bool) {
+        self.streaming_mode = enabled;
+        if enabled {
+            self.frames.clear();
+            self.frame_order.clear();
+            self.current_frame_bytes = 0;
+        } else {
+            self.video_streams.clear();
+            self.video_stream_order.clear();
+        }
+    }
+
+    pub fn streaming_mode(&self) -> bool {
+        self.streaming_mode
+    }
+
+    pub fn cached_static_count(&self) -> usize {
+        self.static_images.len()
     }
 
     fn canonical_key(path: &Path) -> PathBuf {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
-    /// Load or fetch a cached static image decoded to straight RGBA.
+    /// Load or fetch a cached static image decoded to straight RGBA (bounded LRU).
     pub fn load_static_image(&mut self, path: &Path) -> Result<&RgbaBuffer, String> {
         let key = Self::canonical_key(path);
         if !self.static_images.contains_key(&key) {
             let decoded = decode_static_image(path)?;
-            self.static_images.insert(key.clone(), decoded);
+            self.insert_static_image(key.clone(), decoded);
+        } else if let Some(pos) = self.static_order.iter().position(|k| k == &key) {
+            let item = self.static_order.remove(pos).expect("valid index");
+            self.static_order.push_back(item);
         }
         Ok(self.static_images.get(&key).expect("inserted"))
+    }
+
+    fn insert_static_image(&mut self, key: PathBuf, buf: RgbaBuffer) {
+        if let Some(old) = self.static_images.remove(&key) {
+            self.current_static_bytes = self.current_static_bytes.saturating_sub(old.byte_len());
+            if let Some(pos) = self.static_order.iter().position(|k| k == &key) {
+                self.static_order.remove(pos);
+            }
+        }
+        let bytes = buf.byte_len();
+        while self.static_images.len() >= self.max_static_entries
+            || (self.current_static_bytes + bytes > self.max_static_bytes
+                && !self.static_images.is_empty())
+        {
+            if let Some(oldest) = self.static_order.pop_front() {
+                if let Some(removed) = self.static_images.remove(&oldest) {
+                    self.current_static_bytes =
+                        self.current_static_bytes.saturating_sub(removed.byte_len());
+                }
+            } else {
+                break;
+            }
+        }
+        self.current_static_bytes += bytes;
+        self.static_images.insert(key.clone(), buf);
+        self.static_order.push_back(key);
     }
 
     /// Probe or fetch cached video metadata.
@@ -839,6 +1076,60 @@ impl MediaCache {
         Ok(info)
     }
 
+    fn decode_video_frame_streaming(
+        &mut self,
+        key_path: &PathBuf,
+        path: &Path,
+        probe: VideoProbeInfo,
+        frame_idx: u64,
+        source_t: f32,
+    ) -> Result<RgbaBuffer, String> {
+        let can_reuse = self
+            .video_streams
+            .get(key_path)
+            .map(|d| frame_idx >= d.next_frame_idx && frame_idx.saturating_sub(d.next_frame_idx) <= 30)
+            .unwrap_or(false);
+
+        if !can_reuse {
+            // Drop old stream for this path if any, and bound total concurrent stream processes.
+            self.video_streams.remove(key_path);
+            if let Some(pos) = self.video_stream_order.iter().position(|k| k == key_path) {
+                self.video_stream_order.remove(pos);
+            }
+            while self.video_streams.len() >= MAX_VIDEO_STREAMS {
+                if let Some(oldest) = self.video_stream_order.pop_front() {
+                    self.video_streams.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+            let stream = VideoStreamDecoder::spawn(path, probe, frame_idx)?;
+            self.video_streams.insert(key_path.clone(), stream);
+            self.video_stream_order.push_back(key_path.clone());
+        } else if let Some(pos) = self.video_stream_order.iter().position(|k| k == key_path) {
+            let item = self.video_stream_order.remove(pos).expect("valid index");
+            self.video_stream_order.push_back(item);
+        }
+
+        let stream_res = self
+            .video_streams
+            .get_mut(key_path)
+            .expect("video stream inserted")
+            .read_frame(frame_idx)?;
+
+        if let Some(buf) = stream_res {
+            return Ok(buf);
+        }
+
+        // EOF fallback near exact clip boundary: clamp back by one frame duration.
+        let safe_t = if probe.duration_sec > 0.0 {
+            source_t.min((probe.duration_sec - 1.0 / probe.fps.max(1.0)).max(0.0))
+        } else {
+            source_t
+        };
+        decode_video_frame(path, safe_t, Some(probe))
+    }
+
     /// Decode or fetch a cached frame of a video file at `local_t`.
     pub fn load_video_frame(
         &mut self,
@@ -850,7 +1141,13 @@ impl MediaCache {
         loop_video: bool,
     ) -> Result<&RgbaBuffer, String> {
         let key_path = Self::canonical_key(path);
-        let probe = self.probe_video_cached(path)?;
+        let probe = if let Some(&info) = self.probes.get(&key_path) {
+            info
+        } else {
+            let info = probe_video(path)?;
+            self.probes.insert(key_path.clone(), info);
+            info
+        };
         let source_t = compute_video_source_time(
             local_t,
             probe.duration_sec,
@@ -859,11 +1156,19 @@ impl MediaCache {
             playback_rate,
             loop_video,
         );
-        let frame_idx = (source_t * probe.fps.max(1.0)).round().max(0.0) as u64;
+        let frame_idx = ((source_t as f64) * (probe.fps.max(1.0) as f64) + 1e-3)
+            .floor()
+            .max(0.0) as u64;
         let cache_key = (key_path.clone(), frame_idx);
 
         if !self.frames.contains_key(&cache_key) {
-            let decoded = decode_video_frame(path, source_t, Some(probe))?;
+            if self.streaming_mode {
+                self.frames.clear();
+                self.frame_order.clear();
+                self.current_frame_bytes = 0;
+            }
+            let decoded =
+                self.decode_video_frame_streaming(&key_path, path, probe, frame_idx, source_t)?;
             self.insert_frame(cache_key.clone(), decoded);
         } else {
             self.touch_frame(&cache_key);
@@ -892,10 +1197,20 @@ impl MediaCache {
         );
         let formatted = format_sequence_path(pattern, idx);
         let path = resolve_fn(&formatted);
-        let key_path = Self::canonical_key(&path);
+        let key_path = if self.streaming_mode {
+            path.clone()
+        } else {
+            Self::canonical_key(&path)
+        };
         let cache_key = (key_path, idx as u64);
 
         if !self.frames.contains_key(&cache_key) {
+            // In sequential streaming mode, drop previous frame BEFORE allocating the new one!
+            if self.streaming_mode {
+                self.frames.clear();
+                self.frame_order.clear();
+                self.current_frame_bytes = 0;
+            }
             let decoded = decode_static_image(&path)?;
             self.insert_frame(cache_key.clone(), decoded);
         } else {
@@ -910,10 +1225,14 @@ impl MediaCache {
 
     pub fn clear(&mut self) {
         self.static_images.clear();
+        self.static_order.clear();
+        self.current_static_bytes = 0;
         self.probes.clear();
         self.frames.clear();
         self.frame_order.clear();
         self.current_frame_bytes = 0;
+        self.video_streams.clear();
+        self.video_stream_order.clear();
     }
 
     fn touch_frame(&mut self, key: &(PathBuf, u64)) {
@@ -924,8 +1243,19 @@ impl MediaCache {
     }
 
     fn insert_frame(&mut self, key: (PathBuf, u64), buf: RgbaBuffer) {
+        if let Some(old) = self.frames.remove(&key) {
+            self.current_frame_bytes = self.current_frame_bytes.saturating_sub(old.byte_len());
+            if let Some(pos) = self.frame_order.iter().position(|k| k == &key) {
+                self.frame_order.remove(pos);
+            }
+        }
         let bytes = buf.byte_len();
-        while self.frames.len() >= self.max_frame_entries
+        let entry_cap = if self.streaming_mode {
+            1
+        } else {
+            self.max_frame_entries
+        };
+        while self.frames.len() >= entry_cap
             || (self.current_frame_bytes + bytes > self.max_frame_bytes && !self.frames.is_empty())
         {
             if let Some(oldest) = self.frame_order.pop_front() {
@@ -1027,5 +1357,26 @@ mod tests {
         cache.insert_frame((PathBuf::from("a.mp4"), 2), RgbaBuffer::new(4, 4));
         assert_eq!(cache.cached_frame_count(), 2);
         assert!(!cache.frames.contains_key(&(PathBuf::from("a.mp4"), 0)));
+    }
+
+    #[test]
+    fn media_cache_streaming_mode_and_bounded_static_images() {
+        let mut cache = MediaCache::new(16, 128 * 1024 * 1024);
+        cache.set_streaming_mode(true);
+        cache.insert_frame((PathBuf::from("seq"), 0), RgbaBuffer::new(16, 16));
+        cache.insert_frame((PathBuf::from("seq"), 1), RgbaBuffer::new(16, 16));
+        assert_eq!(cache.cached_frame_count(), 1);
+        assert!(cache.frames.contains_key(&(PathBuf::from("seq"), 1)));
+
+        // Duplicate key insert must not double-count bytes.
+        let bytes_before = cache.current_frame_bytes;
+        cache.insert_frame((PathBuf::from("seq"), 1), RgbaBuffer::new(16, 16));
+        assert_eq!(cache.current_frame_bytes, bytes_before);
+
+        // Static image cache must evict once over entry cap.
+        for i in 0..24 {
+            cache.insert_static_image(PathBuf::from(format!("img_{i}.png")), RgbaBuffer::new(8, 8));
+        }
+        assert!(cache.cached_static_count() <= DEFAULT_MAX_STATIC_ENTRIES);
     }
 }

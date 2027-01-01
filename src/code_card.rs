@@ -736,14 +736,14 @@ fn classify_identifier(ident: &str, lang: Lang, followed_by_paren: bool) -> Toke
     TokenKind::Plain
 }
 
-/// Loaded primary monospace font and optional CJK fallback fonts.
+/// Loaded primary monospace font and lazily-loaded CJK fallback fonts.
 pub struct MonospaceFontSet {
     primary_bytes: Vec<u8>,
-    fallback_bytes: Vec<Vec<u8>>,
+    fallback_bytes: std::sync::OnceLock<Vec<Vec<u8>>>,
 }
 
 impl MonospaceFontSet {
-    /// Load primary monospace font (`font_path` override or platform default) and CJK fallbacks.
+    /// Load primary monospace font (`font_path` override or platform default); CJK fallbacks load lazily on demand.
     pub fn load(font_path: Option<&Path>) -> Result<Self, String> {
         let primary_bytes = if let Some(path) = font_path {
             let bytes = fs::read(path).map_err(|e| {
@@ -765,18 +765,9 @@ impl MonospaceFontSet {
             load_platform_monospace_font()?
         };
 
-        let mut fallback_bytes = Vec::new();
-        for candidate in cjk_fallback_candidates() {
-            if let Ok(bytes) = fs::read(candidate) {
-                if FontRef::try_from_slice_and_index(&bytes, 0).is_ok() {
-                    fallback_bytes.push(bytes);
-                }
-            }
-        }
-
         Ok(Self {
             primary_bytes,
-            fallback_bytes,
+            fallback_bytes: std::sync::OnceLock::new(),
         })
     }
 
@@ -784,8 +775,22 @@ impl MonospaceFontSet {
         FontRef::try_from_slice_and_index(&self.primary_bytes, 0).expect("validated font")
     }
 
-    fn fallbacks(&self) -> Vec<FontRef<'_>> {
-        self.fallback_bytes
+    fn fallbacks(&self, needs_non_ascii: bool) -> Vec<FontRef<'_>> {
+        if !needs_non_ascii {
+            return Vec::new();
+        }
+        let loaded = self.fallback_bytes.get_or_init(|| {
+            let mut out = Vec::new();
+            for candidate in cjk_fallback_candidates() {
+                if let Ok(bytes) = fs::read(candidate) {
+                    if FontRef::try_from_slice_and_index(&bytes, 0).is_ok() {
+                        out.push(bytes);
+                    }
+                }
+            }
+            out
+        });
+        loaded
             .iter()
             .filter_map(|b| FontRef::try_from_slice_and_index(b, 0).ok())
             .collect()
@@ -871,7 +876,10 @@ pub fn render_code_card_with_fonts(
 
     let theme = CodeTheme::from_name(spec.theme);
     let primary = fonts.primary();
-    let fallbacks = fonts.fallbacks();
+    let needs_non_ascii = !spec.code.is_ascii()
+        || spec.title.map(|t| !t.is_ascii()).unwrap_or(false)
+        || spec.badges.iter().any(|b| !b.text.is_ascii());
+    let fallbacks = fonts.fallbacks(needs_non_ascii);
 
     let font_size = spec.font_size.max(8.0);
     let scale = PxScale::from(font_size);
