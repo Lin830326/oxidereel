@@ -1,12 +1,11 @@
 use oxidereel::{
     engine::{GpuEngine, VideoEncoder},
-    mcp,
+    mcp::{self, ensure_parent_dir},
     preview::{self, PreviewServerConfig},
     timeline::FilmSpec,
 };
 use serde_json::json;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process;
 
 fn print_usage() {
@@ -103,14 +102,6 @@ fn parse_f32_flag(val: &str, flag: &str) -> Result<f32, String> {
         return Err(format!("Non-finite number for '{flag}': '{val}'"));
     }
     Ok(num)
-}
-
-fn ensure_parent_dir(path: &Path) -> Result<(), String> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
-    }
-    Ok(())
 }
 
 fn run_cli(args: &[String]) -> Result<(), String> {

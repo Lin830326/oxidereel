@@ -22,6 +22,15 @@ pub struct MergeSummary {
     pub elapsed_sec: f64,
 }
 
+/// Create the parent directories of an output file, if it has a parent.
+pub fn ensure_parent_dir(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create directory '{}': {e}", parent.display()))?;
+    }
+    Ok(())
+}
+
 /// Evenly sample `cols * rows` frame indices across `[0, total_frames)`.
 pub fn sample_contact_sheet_frames(total_frames: u32, cols: u32, rows: u32) -> Vec<u32> {
     let total = total_frames.max(1);
@@ -868,6 +877,7 @@ fn handle_tool_call(
             let out_path = PathBuf::from(parse_str_req(args, "out_path")?);
             let spec = load_spec_with_overrides(args, &overrides)?;
 
+            ensure_parent_dir(&out_path)?;
             let eng = get_or_init_engine(engine_cache, spec.width, spec.height, fallback)?;
             let gpu = eng.gpu_name().to_string();
             let ms = eng.save_frame_png(&spec, frame, &out_path)?;
@@ -891,6 +901,7 @@ fn handle_tool_call(
             };
             let spec = load_spec_with_overrides(args, &overrides)?;
 
+            ensure_parent_dir(&out_path)?;
             let eng = get_or_init_engine(engine_cache, spec.width, spec.height, fallback)?;
             let gpu = eng.gpu_name().to_string();
             let (nf, sec) = if start_opt.is_some() || end_opt.is_some() {
@@ -959,6 +970,7 @@ fn handle_tool_call(
                 None => sample_contact_sheet_frames(spec.total_frames(), cols, rows),
             };
 
+            ensure_parent_dir(&out_path)?;
             let eng = get_or_init_engine(engine_cache, spec.width, spec.height, fallback)?;
             let gpu = eng.gpu_name().to_string();
             let ms = eng.render_contact_sheet(&spec, &frames, cols, thumb_width, &out_path)?;
@@ -985,6 +997,7 @@ fn handle_tool_call(
             };
             let spec = load_spec_with_overrides(args, &overrides)?;
 
+            ensure_parent_dir(&out_path)?;
             let eng = get_or_init_engine(engine_cache, spec.width, spec.height, fallback)?;
             let gpu = eng.gpu_name().to_string();
             let (nf, sec) = eng.render_mp4_range_with_encoder(&spec, start_frame, end_frame, &out_path, false, encoder)?;
@@ -1286,6 +1299,25 @@ mod tests {
         )
         .expect("null arguments response");
         assert_eq!(null_args["result"]["isError"], true);
+    }
+
+    #[test]
+    fn ensure_parent_dir_accepts_bare_names_and_reports_parent_file() {
+        ensure_parent_dir(Path::new("frame.png")).unwrap();
+        let seq = TEMP_CONCAT_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("oxidereel_parent_file_{pid}_{seq}"));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"original").unwrap();
+        drop(file);
+        let _guard = TempFileGuard::from_path(path.clone());
+        let err = ensure_parent_dir(&path.join("frame.png")).unwrap_err();
+        assert!(err.contains("Failed to create directory"));
+        assert_eq!(fs::read(&path).unwrap(), b"original");
     }
 
     #[test]
