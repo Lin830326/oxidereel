@@ -205,13 +205,16 @@ pub fn decode_audio_f32(path: &Path) -> Result<Vec<f32>, String> {
 
     let mut raw_pcm = Vec::new();
     if let Some(mut stdout) = child.stdout.take() {
-        stdout.read_to_end(&mut raw_pcm).map_err(|e| {
-            format!(
+        if let Err(e) = stdout.read_to_end(&mut raw_pcm) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = err_handle.join();
+            return Err(format!(
                 "Failed reading decoded PCM stdout from ffmpeg for '{}': {}",
                 path.display(),
                 e
-            )
-        })?;
+            ));
+        }
     }
 
     let status = child.wait().map_err(|e| {
@@ -492,6 +495,57 @@ pub fn render_film_audio(
         return Ok(None);
     };
 
+    if let Some(lufs) = spec.target_lufs {
+        if !lufs.is_finite() {
+            return Err("target_lufs must be finite".to_string());
+        }
+    }
+    if let Some(tp) = spec.target_true_peak {
+        if !tp.is_finite() {
+            return Err("target_true_peak must be finite".to_string());
+        }
+    }
+
+    let track_ids: std::collections::HashSet<&str> = tracks
+        .iter()
+        .filter_map(|t| t.id.as_deref())
+        .collect();
+    for track in &tracks {
+        if !track.volume.is_finite() || track.volume < 0.0 {
+            return Err(format!("Audio track '{}' volume must be finite and >= 0", track.path));
+        }
+        if !track.fade_in.is_finite() || !track.fade_out.is_finite() {
+            return Err(format!("Audio track '{}' fade_in/fade_out must be finite", track.path));
+        }
+        if !track.duck_db.is_finite() || track.duck_db > 0.0 {
+            return Err(format!(
+                "Audio track '{}' duck_db must be finite and <= 0.0 dB (got {})",
+                track.path, track.duck_db
+            ));
+        }
+        if !track.duck_attack.is_finite()
+            || track.duck_attack < 0.0
+            || !track.duck_release.is_finite()
+            || track.duck_release < 0.0
+        {
+            return Err(format!(
+                "Audio track '{}' duck_attack/duck_release must be finite and >= 0",
+                track.path
+            ));
+        }
+        if let Some(ref trig) = track.duck_under {
+            if track.id.as_deref() == Some(trig.as_str()) {
+                return Err(format!("Audio track '{}' cannot duck under itself", trig));
+            }
+            if !track_ids.contains(trig.as_str()) {
+                return Err(format!(
+                    "Audio track '{}' references unknown duck_under trigger '{}'",
+                    track.path, trig
+                ));
+            }
+        }
+    }
+
     let total_frames = ((total_duration.max(0.0) as f64) * SAMPLE_RATE as f64).ceil() as usize;
     if total_frames == 0 {
         let empty = Vec::new();
@@ -530,17 +584,16 @@ pub fn render_film_audio(
             .id
             .as_ref()
             .is_some_and(|id| trigger_ids.contains(id));
-        let is_ducked = track
-            .duck_under
-            .as_ref()
-            .is_some_and(|trig| trigger_ids.contains(trig));
+        let is_ducked = track.duck_under.is_some();
 
         let mut target_buf = if is_ducked {
             Some(vec![0.0f32; total_samples])
         } else {
             None
         };
-        let mut trig_buf_opt = if is_trigger {
+        // Only accumulate non-ducked trigger tracks immediately; ducked trigger tracks
+        // populate `trigger_buffers` AFTER their own ducking pass so chained ducking reads post-duck audio.
+        let mut trig_buf_opt = if is_trigger && !is_ducked {
             Some(
                 trigger_buffers
                     .remove(track.id.as_ref().unwrap())
@@ -559,24 +612,36 @@ pub fn render_film_audio(
             let start_offset_frames =
                 ((track.start as f64) * SAMPLE_RATE as f64).round() as isize;
 
-            for i in 0..clip_frames {
-                let dst_frame_signed = start_offset_frames + i as isize;
-                if dst_frame_signed < 0 {
-                    continue;
-                }
-                let dst_frame = dst_frame_signed as usize;
-                if dst_frame >= total_frames {
-                    break;
-                }
+            // Clamp fade windows to the effective visible timeline range [first_vis..end_vis)
+            // so long BGM tracks under shorter films fade smoothly to silence before film end.
+            let first_vis = if start_offset_frames < 0 {
+                (-start_offset_frames) as usize
+            } else {
+                0
+            };
+            let end_vis = if start_offset_frames >= total_frames as isize {
+                0
+            } else {
+                ((total_frames as isize) - start_offset_frames)
+                    .min(clip_frames as isize)
+                    .max(0) as usize
+            };
+            let visible_frames = end_vis.saturating_sub(first_vis);
+            let eff_fade_in = fade_in_frames.min(visible_frames);
+            let eff_fade_out = fade_out_frames.min(visible_frames);
+
+            for i in first_vis..end_vis {
+                let dst_frame = (start_offset_frames + i as isize) as usize;
+                let vis_i = i - first_vis;
 
                 let mut env = 1.0f32;
-                if fade_in_frames > 0 && i < fade_in_frames {
-                    let u = (i as f64 + 0.5) / fade_in_frames as f64;
+                if eff_fade_in > 0 && vis_i < eff_fade_in {
+                    let u = (vis_i as f64 + 0.5) / eff_fade_in as f64;
                     env *= (0.5 * (1.0 - (PI * u).cos())) as f32;
                 }
-                if fade_out_frames > 0 && i >= clip_frames.saturating_sub(fade_out_frames) {
-                    let rem = clip_frames - 1 - i;
-                    let u = (rem as f64 + 0.5) / fade_out_frames as f64;
+                if eff_fade_out > 0 && vis_i >= visible_frames.saturating_sub(eff_fade_out) {
+                    let rem = visible_frames - 1 - vis_i;
+                    let u = (rem as f64 + 0.5) / eff_fade_out as f64;
                     env *= (0.5 * (1.0 - (PI * u).cos())) as f32;
                 }
 
@@ -609,26 +674,41 @@ pub fn render_film_audio(
         }
     }
 
-    // Apply O(1)-memory sliding-window sidechain ducking for ducked tracks into `master`.
-    for (ducked_spec, ducked_buf) in ducked_tracks {
-        if let Some(ref trigger_id) = ducked_spec.duck_under {
+    // Resolve sidechain ducking in topological order so chained ducking (C -> B -> A)
+    // reads post-ducked trigger buffers and rejects cyclic ducking graphs.
+    let mut pending = ducked_tracks;
+    while !pending.is_empty() {
+        let mut next_pending = Vec::new();
+        let mut progressed = false;
+        for (ducked_spec, mut ducked_buf) in pending {
+            let trigger_id = ducked_spec
+                .duck_under
+                .as_deref()
+                .expect("ducked track has duck_under");
             if let Some(trigger_buf) = trigger_buffers.get(trigger_id) {
-                // Exclude self-triggering when a track sets duck_under == id.
-                if ducked_spec.id.as_deref() != Some(trigger_id.as_str()) {
-                    apply_sidechain_duck_into_master(
-                        &mut master,
-                        &ducked_buf,
-                        trigger_buf,
-                        total_frames,
-                        &ducked_spec,
-                    );
-                    continue;
+                apply_sidechain_duck_in_place(&mut ducked_buf, trigger_buf, total_frames, &ducked_spec);
+                for i in 0..total_samples {
+                    master[i] += ducked_buf[i];
                 }
+                if let Some(ref own_id) = ducked_spec.id {
+                    if trigger_ids.contains(own_id) {
+                        let entry = trigger_buffers
+                            .entry(own_id.clone())
+                            .or_insert_with(|| vec![0.0f32; total_samples]);
+                        for i in 0..total_samples {
+                            entry[i] += ducked_buf[i];
+                        }
+                    }
+                }
+                progressed = true;
+            } else {
+                next_pending.push((ducked_spec, ducked_buf));
             }
         }
-        for i in 0..total_samples {
-            master[i] += ducked_buf[i];
+        if !progressed {
+            return Err("Cyclic audio sidechain duck_under dependency detected".to_string());
         }
+        pending = next_pending;
     }
     drop(trigger_buffers);
 
@@ -656,10 +736,9 @@ pub fn write_temp_mix_wav(
     Ok(Some((guard, report)))
 }
 
-/// Apply O(1)-memory sliding-window sidechain gain reduction directly into `master`.
-fn apply_sidechain_duck_into_master(
-    master: &mut [f32],
-    ducked_buf: &[f32],
+/// Apply O(1)-memory sliding-window sidechain gain reduction in place on `ducked_buf`.
+fn apply_sidechain_duck_in_place(
+    ducked_buf: &mut [f32],
     trigger_buf: &[f32],
     total_frames: usize,
     ducked_spec: &AudioTrackSpec,
@@ -671,7 +750,12 @@ fn apply_sidechain_duck_into_master(
     let win_frames = ((0.020 * SAMPLE_RATE as f64).round() as usize).max(1);
     let half_win = win_frames / 2;
     let threshold_sq = 0.01f64 * 0.01f64;
-    let duck_gain = 10.0_f64.powf((ducked_spec.duck_db as f64) / 20.0);
+    let safe_db = if ducked_spec.duck_db.is_finite() {
+        ducked_spec.duck_db.min(0.0) as f64
+    } else {
+        -12.0
+    };
+    let duck_gain = 10.0_f64.powf(safe_db / 20.0).clamp(0.0, 1.0);
     let attack_coeff =
         (-3.0 / (ducked_spec.duck_attack.max(1e-4) as f64 * SAMPLE_RATE as f64)).exp();
     let release_coeff =
@@ -681,6 +765,8 @@ fn apply_sidechain_duck_into_master(
         let base = f * CHANNELS;
         let l = trigger_buf[base] as f64;
         let r = trigger_buf[base + 1] as f64;
+        let l = if l.is_finite() { l } else { 0.0 };
+        let r = if r.is_finite() { r } else { 0.0 };
         0.5 * (l * l + r * r)
     };
 
@@ -717,11 +803,11 @@ fn apply_sidechain_duck_into_master(
         } else {
             release_coeff
         };
-        env = coeff * env + (1.0 - coeff) * target;
+        env = (coeff * env + (1.0 - coeff) * target).clamp(0.0, 1.0);
         let g = env as f32;
         let base = f * CHANNELS;
-        master[base] += ducked_buf[base] * g;
-        master[base + 1] += ducked_buf[base + 1] * g;
+        ducked_buf[base] *= g;
+        ducked_buf[base + 1] *= g;
     }
 }
 
@@ -1177,51 +1263,79 @@ pub fn normalize_to_lufs(
     measure_loudness(samples, sample_rate)
 }
 
-/// Smooth 5 ms lookahead, 60 ms release stereo linked peak limiter.
+/// Smooth 5 ms lookahead, 60 ms release stereo-linked 4x True Peak limiter.
+/// Uses 4x oversampled per-frame True Peak detection and a smooth attack ramp across
+/// the lookahead window (preventing both inter-sample overshoot and 1-sample hard steps).
 fn apply_lookahead_limiter(samples: &mut [f32], sample_rate: u32, ceiling_lin: f64) {
     let frames = samples.len() / CHANNELS;
-    if frames == 0 || ceiling_lin <= 0.0 {
+    if frames == 0 || !ceiling_lin.is_finite() || ceiling_lin <= 0.0 {
         return;
     }
 
-    let lookahead = ((0.005 * sample_rate.max(1) as f64).round() as usize).max(1);
-    let release_coeff = (-3.0 / (0.060 * sample_rate.max(1) as f64)).exp();
+    let sr = sample_rate.max(1) as f64;
+    let lookahead = ((0.005 * sr).round() as usize).max(1);
+    let release_coeff = (-3.0 / (0.060 * sr)).exp();
+    let phases = build_4x_polyphase_taps();
 
-    let mut frame_peaks = Vec::with_capacity(frames);
+    // Compute per-frame 4x oversampled stereo True Peak envelope.
+    let mut target_gain = vec![1.0f64; frames];
     for f in 0..frames {
-        let l = (samples[f * CHANNELS] as f64).abs();
-        let r = (samples[f * CHANNELS + 1] as f64).abs();
-        frame_peaks.push(l.max(r));
-    }
-
-    let mut gain = vec![1.0f64; frames];
-    let mut env = 1.0f64;
-    for f in 0..frames {
-        let win_end = (f + lookahead).min(frames);
-        let mut local_peak = 0.0f64;
-        for &p in &frame_peaks[f..win_end] {
-            if p > local_peak {
-                local_peak = p;
+        let mut tp = 0.0f64;
+        for ch in 0..CHANNELS {
+            let c = samples[f * CHANNELS + ch] as f64;
+            if c.is_finite() {
+                tp = tp.max(c.abs());
+            }
+            for taps in &phases {
+                let mut acc = 0.0f64;
+                for (k, &w) in taps.iter().enumerate() {
+                    let src_signed = f as isize + (k as isize - 5);
+                    if src_signed >= 0 && (src_signed as usize) < frames {
+                        let s = samples[src_signed as usize * CHANNELS + ch] as f64;
+                        if s.is_finite() {
+                            acc += w * s;
+                        }
+                    }
+                }
+                tp = tp.max(acc.abs());
             }
         }
-        let target_g = if local_peak > ceiling_lin {
-            ceiling_lin / local_peak
-        } else {
-            1.0
-        };
-        if target_g < env {
-            // Instant fast attack over lookahead window.
-            env = target_g;
-        } else {
-            env = release_coeff * env + (1.0 - release_coeff) * target_g;
+        if tp > ceiling_lin {
+            target_gain[f] = (ceiling_lin / tp).clamp(0.0, 1.0);
         }
-        gain[f] = env;
     }
 
-    for (f, &g) in gain.iter().enumerate().take(frames) {
+    // Smooth lookahead attack: linearly ramp gain down over `lookahead` frames preceding each peak
+    // so the ceiling is reached smoothly at the peak with zero 1-sample discontinuity.
+    let mut smooth_gain = target_gain.clone();
+    for f in (0..frames).rev() {
+        let g_here = target_gain[f];
+        if g_here < 1.0 {
+            let start = f.saturating_sub(lookahead);
+            let span = (f - start).max(1) as f64;
+            for (j, slot) in smooth_gain.iter_mut().enumerate().take(f).skip(start) {
+                let u = (j - start) as f64 / span;
+                // Cosine ease-in from 1.0 down to g_here across lookahead window
+                let eased = 0.5 * (1.0 - (PI * u).cos());
+                let ramped = 1.0 - (1.0 - g_here) * eased;
+                if ramped < *slot {
+                    *slot = ramped;
+                }
+            }
+        }
+    }
+
+    // Forward release smoothing while guaranteeing gain never exceeds `smooth_gain[f]`.
+    let mut env = 1.0f64;
+    for (f, &sg) in smooth_gain.iter().enumerate().take(frames) {
+        if sg <= env {
+            env = sg;
+        } else {
+            env = (release_coeff * env + (1.0 - release_coeff) * sg).min(sg);
+        }
         let base = f * CHANNELS;
-        samples[base] = (samples[base] as f64 * g) as f32;
-        samples[base + 1] = (samples[base + 1] as f64 * g) as f32;
+        samples[base] = (samples[base] as f64 * env) as f32;
+        samples[base + 1] = (samples[base + 1] as f64 * env) as f32;
     }
 }
 
@@ -1229,6 +1343,98 @@ fn apply_lookahead_limiter(samples: &mut [f32], sample_rate: u32, ceiling_lin: f
 mod tests {
     use super::*;
     use crate::timeline::SceneSpec;
+
+    #[test]
+    fn long_track_fade_out_clamps_to_film_end_and_duck_validation_rejects_bad_configs() {
+        let guard_bgm = TempFileGuard::new("issue11_long_bgm");
+        let guard_vo = TempFileGuard::new("issue11_vo");
+        let bgm = sine_stereo(220.0, 0.5, 4.0, SAMPLE_RATE);
+        let vo = sine_stereo(880.0, 0.5, 1.0, SAMPLE_RATE);
+        write_wav_f32(guard_bgm.path(), &bgm, SAMPLE_RATE).unwrap();
+        write_wav_f32(guard_vo.path(), &vo, SAMPLE_RATE).unwrap();
+
+        // 4s BGM under a 1.0s film with fade_out: 0.25s must fade to near-zero by t=1.0s.
+        let spec = FilmSpec {
+            scenes: vec![SceneSpec {
+                id: "s0".to_string(),
+                duration: 1.0,
+                ..Default::default()
+            }],
+            audio_tracks: vec![AudioTrackSpec {
+                path: guard_bgm.path().to_string_lossy().into_owned(),
+                fade_out: 0.25,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let (mixed, _) = render_film_audio(&spec, 1.0).unwrap().unwrap();
+        let tail_samples = &mixed[mixed.len() - 200..];
+        let tail_peak = tail_samples.iter().map(|s| s.abs()).fold(0.0f32, f32::max);
+        assert!(
+            tail_peak < 0.02,
+            "4s track under 1s film must fade out smoothly at film end, got tail_peak={tail_peak}"
+        );
+
+        // Positive duck_db must be rejected.
+        let mut bad_pos = spec.clone();
+        bad_pos.audio_tracks = vec![
+            AudioTrackSpec {
+                id: Some("vo".to_string()),
+                path: guard_vo.path().to_string_lossy().into_owned(),
+                ..Default::default()
+            },
+            AudioTrackSpec {
+                path: guard_bgm.path().to_string_lossy().into_owned(),
+                duck_under: Some("vo".to_string()),
+                duck_db: 6.0,
+                ..Default::default()
+            },
+        ];
+        assert!(render_film_audio(&bad_pos, 1.0).is_err());
+
+        // Missing trigger ID and self-ducking must be rejected.
+        let mut bad_missing = spec.clone();
+        bad_missing.audio_tracks[0].duck_under = Some("nonexistent".to_string());
+        assert!(render_film_audio(&bad_missing, 1.0).is_err());
+
+        let mut bad_self = spec.clone();
+        bad_self.audio_tracks[0].id = Some("bgm".to_string());
+        bad_self.audio_tracks[0].duck_under = Some("bgm".to_string());
+        assert!(render_film_audio(&bad_self, 1.0).is_err());
+
+        // Chained ducking (C -> B -> A) must resolve cleanly without error.
+        let chained = FilmSpec {
+            scenes: vec![SceneSpec {
+                id: "s0".to_string(),
+                duration: 1.0,
+                ..Default::default()
+            }],
+            audio_tracks: vec![
+                AudioTrackSpec {
+                    id: Some("a".to_string()),
+                    path: guard_vo.path().to_string_lossy().into_owned(),
+                    ..Default::default()
+                },
+                AudioTrackSpec {
+                    id: Some("b".to_string()),
+                    path: guard_bgm.path().to_string_lossy().into_owned(),
+                    duck_under: Some("a".to_string()),
+                    duck_db: -12.0,
+                    ..Default::default()
+                },
+                AudioTrackSpec {
+                    id: Some("c".to_string()),
+                    path: guard_bgm.path().to_string_lossy().into_owned(),
+                    duck_under: Some("b".to_string()),
+                    duck_db: -6.0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let (ch_mix, _) = render_film_audio(&chained, 1.0).unwrap().unwrap();
+        assert!(ch_mix.iter().all(|s| s.is_finite()));
+    }
 
     fn sine_stereo(freq_hz: f32, amp: f32, duration_sec: f32, sr: u32) -> Vec<f32> {
         let frames = (duration_sec * sr as f32).round() as usize;

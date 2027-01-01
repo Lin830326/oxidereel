@@ -292,9 +292,22 @@ pub(super) fn stream_mp4_range(
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn ffmpeg (is ffmpeg on PATH?): {e}"))?;
+        // RAII guard ensures ffmpeg is killed & reaped BEFORE `_temp_wav_guard` drops on Windows.
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut c) = self.0.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+            }
+        }
+
+        let mut child_guard = ChildGuard(Some(
+            cmd.spawn()
+                .map_err(|e| format!("Failed to spawn ffmpeg (is ffmpeg on PATH?): {e}"))?,
+        ));
+        let child = child_guard.0.as_mut().expect("child spawned");
         let mut stdin = child.stdin.take().ok_or("Failed to open ffmpeg stdin")?;
         let stderr_handle = audio::spawn_stderr_tail_reader(child.stderr.take());
 
@@ -330,6 +343,7 @@ pub(super) fn stream_mp4_range(
         }
         drop(tx);
 
+        let mut child = child_guard.0.take().expect("child present");
         let writer_res = match writer_handle.join() {
             Ok(r) => r,
             Err(_) => {

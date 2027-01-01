@@ -1067,18 +1067,26 @@ impl Default for BeatGridSpec {
 }
 
 impl BeatGridSpec {
-    /// Evaluate `(beat_index, beat_phase, beat_pulse)` at `global_time` (seconds).
+    /// Evaluate `(beat_index, beat_phase, beat_pulse)` at `global_time` (seconds) in `f64` precision.
     pub fn evaluate(&self, global_time: f32) -> (u32, f32, f32) {
-        if !self.bpm.is_finite() || self.bpm <= 0.0 {
+        if !self.bpm.is_finite()
+            || self.bpm <= 0.0
+            || !self.offset.is_finite()
+            || !global_time.is_finite()
+        {
             return (0, 0.0, 0.0);
         }
-        let rel = global_time - self.offset;
-        if rel < 0.0 {
+        let rel = (global_time as f64) - (self.offset as f64);
+        if rel < -1e-9 {
             return (0, 0.0, 0.0);
         }
-        let beat_pos = rel * (self.bpm / 60.0);
-        let beat_index = beat_pos.floor() as u32;
-        let beat_phase = beat_pos.fract();
+        let mut beat_pos = rel.max(0.0) * ((self.bpm as f64) / 60.0);
+        let nearest = beat_pos.round();
+        if (beat_pos - nearest).abs() < 1e-6 {
+            beat_pos = nearest;
+        }
+        let beat_index = beat_pos.floor().max(0.0) as u32;
+        let beat_phase = (beat_pos - beat_pos.floor()).clamp(0.0, 1.0) as f32;
         let beat_pulse = (-beat_phase * 4.0).exp();
         (beat_index, beat_phase, beat_pulse)
     }
@@ -1166,8 +1174,18 @@ impl FilmSpec {
         for (k, v) in overrides {
             if k == "crt_strength" {
                 self.crt_strength = *v;
+                for scene in &mut self.scenes {
+                    if scene.crt_strength.is_some() {
+                        scene.crt_strength = Some(*v);
+                    }
+                }
             } else {
                 self.params.insert(k.clone(), *v);
+                for scene in &mut self.scenes {
+                    if scene.params.contains_key(k) {
+                        scene.params.insert(k.clone(), *v);
+                    }
+                }
             }
         }
     }
@@ -1184,13 +1202,27 @@ impl FilmSpec {
         let mut cursor = 0.0f32;
 
         for (i, s) in self.scenes.iter().enumerate() {
-            let d = s.duration.max(0.0);
+            let d = if s.duration.is_finite() && s.duration > 0.0 {
+                s.duration
+            } else {
+                0.0
+            };
             let overlap = if i + 1 < n {
                 if let Some(ref tr) = s.transition {
-                    let next_d = self.scenes[i + 1].duration.max(0.0);
+                    let next_raw = self.scenes[i + 1].duration;
+                    let next_d = if next_raw.is_finite() && next_raw > 0.0 {
+                        next_raw
+                    } else {
+                        0.0
+                    };
                     let max_cur = (d - prev_overlap).max(0.0) * 0.99;
                     let max_next = next_d * 0.99;
-                    tr.duration.max(0.0).min(max_cur).min(max_next)
+                    let tr_d = if tr.duration.is_finite() && tr.duration > 0.0 {
+                        tr.duration
+                    } else {
+                        0.0
+                    };
+                    tr_d.min(max_cur).min(max_next)
                 } else {
                     0.0
                 }
@@ -1216,7 +1248,7 @@ impl FilmSpec {
     }
 
     pub fn total_frames(&self) -> u32 {
-        (self.total_duration() * self.fps as f32).round().max(1.0) as u32
+        (self.total_duration() * self.fps.max(1) as f32).round().max(1.0) as u32
     }
 
     pub fn evaluate_beat(&self, global_time: f32) -> (u32, f32, f32) {
@@ -1234,28 +1266,43 @@ impl FilmSpec {
 
     /// Map a global frame index to primary scene timing plus optional overlapping transition state.
     pub fn resolve_frame_with_transition(&self, frame_idx: u32) -> FrameResolution<'_> {
-        let global_t = frame_idx as f32 / self.fps as f32;
+        assert!(
+            !self.scenes.is_empty(),
+            "FilmSpec::resolve_frame_with_transition requires at least one scene (call validate())"
+        );
+        let safe_fps = self.fps.max(1) as f32;
+        let global_t = frame_idx as f32 / safe_fps;
         let timings = self.scene_timings();
         let has_overlap = timings.iter().any(|&(_, _, ov)| ov > 1e-6);
 
         if !has_overlap {
             let mut rem = global_t;
             for (idx, s) in self.scenes.iter().enumerate() {
-                if rem < s.duration || idx == self.scenes.len() - 1 {
+                let dur = if s.duration.is_finite() && s.duration > 0.0 {
+                    s.duration
+                } else {
+                    0.0
+                };
+                if rem < dur || idx == self.scenes.len() - 1 {
                     return FrameResolution {
                         scene_idx: idx,
-                        local_t: rem.min(s.duration),
+                        local_t: rem.clamp(0.0, dur),
                         scene: s,
                         global_time: global_t,
                         transition: None,
                     };
                 }
-                rem -= s.duration;
+                rem -= dur;
             }
             let last = self.scenes.len() - 1;
+            let last_dur = if self.scenes[last].duration.is_finite() && self.scenes[last].duration > 0.0 {
+                self.scenes[last].duration
+            } else {
+                0.0
+            };
             return FrameResolution {
                 scene_idx: last,
-                local_t: self.scenes[last].duration,
+                local_t: last_dur,
                 scene: &self.scenes[last],
                 global_time: global_t,
                 transition: None,
@@ -1269,11 +1316,11 @@ impl FilmSpec {
                 continue;
             }
             let next_start = timings[i + 1].0;
+            let next_dur = timings[i + 1].1;
             let ov_end = s_start + s_dur;
             if global_t >= next_start && global_t < ov_end {
                 let outgoing_local_t = (global_t - s_start).clamp(0.0, s_dur);
-                let incoming_local_t =
-                    (global_t - next_start).clamp(0.0, self.scenes[i + 1].duration);
+                let incoming_local_t = (global_t - next_start).clamp(0.0, next_dur);
                 let progress = ((global_t - next_start) / overlap).clamp(0.0, 1.0);
                 let transition = self.scenes[i].transition.as_ref().expect("overlap > 0");
                 let (scene_idx, local_t, scene) = if progress >= 0.5 {

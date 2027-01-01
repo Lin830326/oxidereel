@@ -191,13 +191,14 @@ fn evaluate_keyframes(keyframes: &[Keyframe], t: f32) -> f32 {
         if kf.time < earliest.time {
             earliest = kf;
         }
-        if kf.time > latest.time {
+        // Use `>=` so duplicate final timestamps resolve to the latest keyframe value.
+        if kf.time >= latest.time {
             latest = kf;
         }
         if kf.time <= t && prev.is_none_or(|p| kf.time >= p.time) {
             prev = Some(kf);
         }
-        if kf.time >= t && next.is_none_or(|n| kf.time <= n.time) {
+        if kf.time > t && next.is_none_or(|n| kf.time < n.time) {
             next = Some(kf);
         }
     }
@@ -217,12 +218,8 @@ fn evaluate_keyframes(keyframes: &[Keyframe], t: f32) -> f32 {
     }
 
     let u = ((t - k0.time) / dt).clamp(0.0, 1.0);
-    let easing = if k0.easing != EasingSpec::Linear {
-        k0.easing
-    } else {
-        k1.easing
-    };
-    let eased = easing.apply(u);
+    // Respect `k0.easing` directly (do not let `k1.easing` override an intentional Linear segment).
+    let eased = k0.easing.apply(u);
     k0.value + (k1.value - k0.value) * eased
 }
 
@@ -272,47 +269,78 @@ impl Default for SpringSpec {
 }
 
 impl SpringSpec {
-    /// Integrate the damped spring ODE deterministically via sub-stepped RK4.
+    /// Exact O(1) closed-form analytical solution of `m * x'' + c * x' + k * (x - to) = 0`
+    /// in `f64` precision. Unconditionally stable at any stiffness or duration (no RK4 step blowup
+    /// and no 60 s cutoff).
     pub fn evaluate(&self, local_t: f32) -> f32 {
-        if local_t <= self.start {
+        if !local_t.is_finite() || !self.start.is_finite() || local_t <= self.start {
             return self.from;
         }
 
-        let k = self.stiffness.max(0.0);
-        let c = self.damping.max(0.0);
-        let m = self.mass.max(1e-4);
+        let t = (local_t as f64) - (self.start as f64);
+        let from = self.from as f64;
+        let to = self.to as f64;
+        let y0 = from - to;
+        let v0 = if self.initial_velocity.is_finite() {
+            self.initial_velocity as f64
+        } else {
+            0.0
+        };
+        let k = if self.stiffness.is_finite() {
+            (self.stiffness as f64).max(0.0)
+        } else {
+            0.0
+        };
+        let c = if self.damping.is_finite() {
+            (self.damping as f64).max(0.0)
+        } else {
+            0.0
+        };
+        let m = if self.mass.is_finite() {
+            (self.mass as f64).max(1e-6)
+        } else {
+            1.0
+        };
 
-        let mut x = self.from;
-        let mut v = self.initial_velocity;
-        let mut remaining = (local_t - self.start).min(60.0);
-        const STEP: f32 = 1.0 / 240.0;
-
-        let accel = |px: f32, pv: f32| -> f32 { (-k * (px - self.to) - c * pv) / m };
-
-        while remaining > 0.0 {
-            let dt = remaining.min(STEP);
-            let k1_x = v;
-            let k1_v = accel(x, v);
-
-            let k2_x = v + 0.5 * dt * k1_v;
-            let k2_v = accel(x + 0.5 * dt * k1_x, k2_x);
-
-            let k3_x = v + 0.5 * dt * k2_v;
-            let k3_v = accel(x + 0.5 * dt * k2_x, k3_x);
-
-            let k4_x = v + dt * k3_v;
-            let k4_v = accel(x + dt * k3_x, k4_x);
-
-            x += (dt / 6.0) * (k1_x + 2.0 * k2_x + 2.0 * k3_x + k4_x);
-            v += (dt / 6.0) * (k1_v + 2.0 * k2_v + 2.0 * k3_v + k4_v);
-            remaining -= dt;
-
-            if (x - self.to).abs() < 1e-6 && v.abs() < 1e-6 {
-                return self.to;
+        let y = if k <= 1e-12 {
+            // Degenerate zero-stiffness spring: pure viscous damping or ballistic coasting.
+            if c <= 1e-12 {
+                y0 + v0 * t
+            } else {
+                let gamma = c / m;
+                y0 + v0 * (1.0 - (-gamma * t).exp()) / gamma
             }
-        }
+        } else {
+            let w0 = (k / m).sqrt();
+            let zeta = c / (2.0 * (k * m).sqrt());
+            if zeta < 1.0 - 1e-7 {
+                // Underdamped oscillation
+                let wd = w0 * (1.0 - zeta * zeta).sqrt();
+                let decay = (-zeta * w0 * t).exp();
+                let a = y0;
+                let b = (v0 + zeta * w0 * y0) / wd;
+                decay * (a * (wd * t).cos() + b * (wd * t).sin())
+            } else if (zeta - 1.0).abs() <= 1e-7 {
+                // Critically damped
+                let decay = (-w0 * t).exp();
+                decay * (y0 + (v0 + w0 * y0) * t)
+            } else {
+                // Overdamped
+                let s = (zeta * zeta - 1.0).sqrt();
+                let r1 = -w0 * (zeta - s);
+                let r2 = -w0 * (zeta + s);
+                let c1 = (v0 - r2 * y0) / (r1 - r2);
+                let c2 = y0 - c1;
+                c1 * (r1 * t).exp() + c2 * (r2 * t).exp()
+            }
+        };
 
-        x
+        let res = to + y;
+        if res.is_finite() {
+            res as f32
+        } else {
+            self.to
+        }
     }
 }
 
@@ -351,16 +379,105 @@ impl Default for BeatExprSpec {
 
 impl BeatExprSpec {
     pub fn evaluate(&self, beat_pulse: f32) -> f32 {
-        if beat_pulse <= 0.0 {
+        if !beat_pulse.is_finite() || beat_pulse <= 0.0 {
             return self.base;
         }
-        if (self.decay - 4.0).abs() < 1e-5 && (self.subdivision - 1.0).abs() < 1e-5 {
+        let sub = if self.subdivision.is_finite() {
+            self.subdivision.max(1e-3)
+        } else {
+            1.0
+        };
+        let decay = if self.decay.is_finite() {
+            self.decay.max(0.0)
+        } else {
+            4.0
+        };
+        if (decay - 4.0).abs() < 1e-5 && (sub - 1.0).abs() < 1e-5 {
             return self.base + self.amplitude * beat_pulse;
         }
         let approx_phase = (-beat_pulse.clamp(1e-6, 1.0).ln() / 4.0).clamp(0.0, 1.0);
-        let sub = self.subdivision.max(0.25);
-        let sub_phase = (approx_phase * sub).fract();
-        let pulse = (-sub_phase * self.decay.max(0.0)).exp();
+        let sub_phase = if sub >= 1.0 {
+            (approx_phase * sub).fract()
+        } else {
+            // Sub-beat subdivisions (< 1.0) stretch the decay envelope smoothly across the beat.
+            approx_phase * sub
+        };
+        let pulse = (-sub_phase * decay).exp();
         self.base + self.amplitude * pulse
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyframes_preserve_linear_k0_and_duplicate_final_timestamp() {
+        let kfs = vec![
+            Keyframe {
+                time: 0.0,
+                value: 0.0,
+                easing: EasingSpec::Linear,
+            },
+            Keyframe {
+                time: 1.0,
+                value: 10.0,
+                easing: EasingSpec::EaseOut,
+            },
+            Keyframe {
+                time: 1.0,
+                value: 20.0,
+                easing: EasingSpec::Linear,
+            },
+        ];
+        // Midpoint of [0, 1] must stay linear (5.0), not stolen by k1's EaseOut.
+        assert!((evaluate_keyframes(&kfs, 0.5) - 5.0).abs() < 1e-4);
+        // At and past duplicate final timestamp t=1.0, return the latest keyframe (20.0).
+        assert!((evaluate_keyframes(&kfs, 1.0) - 20.0).abs() < 1e-4);
+        assert!((evaluate_keyframes(&kfs, 2.0) - 20.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn analytical_spring_handles_extreme_stiffness_and_long_durations() {
+        let stiff = SpringSpec {
+            from: 0.0,
+            to: 1.0,
+            stiffness: 50_000.0,
+            damping: 200.0,
+            mass: 1.0,
+            start: 0.0,
+            initial_velocity: 0.0,
+        };
+        let v_mid = stiff.evaluate(0.05);
+        assert!(v_mid.is_finite());
+        assert!((stiff.evaluate(1.0) - 1.0).abs() < 1e-4);
+
+        // Critically damped & overdamped long duration (> 60s) must never freeze early.
+        let slow = SpringSpec {
+            from: 0.0,
+            to: 10.0,
+            stiffness: 0.01,
+            damping: 0.2,
+            mass: 1.0,
+            start: 0.0,
+            initial_velocity: 0.0,
+        };
+        let at_60 = slow.evaluate(60.0);
+        let at_120 = slow.evaluate(120.0);
+        assert!(at_120 > at_60 && (at_120 - 10.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn beat_expr_subdivision_below_one_decays_smoothly() {
+        let beat = BeatExprSpec {
+            base: 1.0,
+            amplitude: 1.0,
+            decay: 4.0,
+            subdivision: 0.5,
+        };
+        let p0 = beat.evaluate(1.0);
+        let p_mid = beat.evaluate((-0.5_f32 * 4.0).exp());
+        assert!((p0 - 2.0).abs() < 1e-4);
+        assert!(p_mid > 1.2 && p_mid < p0);
     }
 }

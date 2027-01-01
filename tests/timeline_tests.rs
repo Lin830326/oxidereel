@@ -440,3 +440,45 @@ fn tl_11_subtitles_srt_vtt_ass_and_karaoke_highlights() {
     let h_late = compute_word_highlights(&ass_cues[0], 2.0);
     assert!(h_late[1].active);
 }
+
+#[test]
+fn tl_12_beat_grid_f64_exact_beats_and_scene_override_precedence() {
+    // 1.8s @ 100 BPM = exact beat 3 (f32 previously rounded to 2.9999998 -> beat 2).
+    let grid = BeatGridSpec {
+        bpm: 100.0,
+        offset: 0.0,
+        beats_per_bar: 4,
+    };
+    let (idx, phase, pulse) = grid.evaluate(1.8);
+    assert_eq!(idx, 3);
+    assert!(phase.abs() < 1e-5, "expected phase ~0.0, got {phase}");
+    assert!((pulse - 1.0).abs() < 1e-5, "expected pulse ~1.0, got {pulse}");
+
+    // Non-finite offset must return zeros safely.
+    let bad_grid = BeatGridSpec {
+        bpm: 120.0,
+        offset: f32::NAN,
+        beats_per_bar: 4,
+    };
+    assert_eq!(bad_grid.evaluate(1.0), (0, 0.0, 0.0));
+
+    // apply_overrides must also override scene-level crt_strength & scene.params.
+    let mut spec = FilmSpec {
+        crt_strength: 0.5,
+        scenes: vec![oxidereel::timeline::SceneSpec {
+            id: "s0".to_string(),
+            duration: 2.0,
+            crt_strength: Some(0.8),
+            params: [("exposure".to_string(), 1.0)].into_iter().collect(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    spec.apply_overrides(&[
+        ("crt_strength".to_string(), 0.0),
+        ("exposure".to_string(), 2.5),
+    ]);
+    assert_eq!(spec.crt_strength, 0.0);
+    assert_eq!(spec.scenes[0].crt_strength, Some(0.0));
+    assert_eq!(spec.scenes[0].params.get("exposure"), Some(&2.5));
+}
