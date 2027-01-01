@@ -1,0 +1,127 @@
+name: Release Prebuilt Binaries
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach prebuilt binaries to (e.g. v0.2.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            ext: .exe
+          - os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            ext: ""
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            ext: ""
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package archive (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          NAME="oxidereel-${TAG}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist staging
+          cp "target/${{ matrix.target }}/release/oxidereel" staging/oxidereel
+          cp LICENSE README.md staging/
+          chmod +x staging/oxidereel
+          tar -C staging -czf "dist/${NAME}" oxidereel LICENSE README.md
+          shasum -a 256 "dist/${NAME}" > "dist/${NAME}.sha256"
+
+      - name: Package archive (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $name = "oxidereel-$tag-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\oxidereel.exe" "staging\oxidereel.exe"
+          Copy-Item LICENSE, README.md "staging\"
+          Compress-Archive -Path "staging\*" -DestinationPath "dist\$name" -Force
+          $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $name" | Out-File -Encoding ascii "dist\$name.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*
+
+  publish-release:
+    name: Attach Binaries to GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: all-dist
+          merge-multiple: true
+
+      - name: Combine SHA256SUMS and upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          cat all-dist/*.sha256 > all-dist/SHA256SUMS.txt
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --title "OxideReel ${TAG}" --generate-notes
+          fi

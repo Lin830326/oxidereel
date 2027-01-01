@@ -19,6 +19,7 @@ exclude = [
     "*.jpg",
     "*.wav",
     "benchmarks/",
+    "packages/",
 ]
 
 [dependencies]

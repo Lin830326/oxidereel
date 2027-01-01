@@ -1,0 +1,52 @@
+{
+  "name": "oxidereel",
+  "version": "0.2.1",
+  "description": "Code-first headless Rust + wgpu GPU video & motion-graphics engine for AI agents. Native 1080p/4K rendering with built-in 8-tool MCP server and zero Chromium.",
+  "license": "MIT",
+  "author": "Lin830326",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Lin830326/oxidereel.git"
+  },
+  "homepage": "https://github.com/Lin830326/oxidereel#readme",
+  "bugs": {
+    "url": "https://github.com/Lin830326/oxidereel/issues"
+  },
+  "keywords": [
+    "video",
+    "wgpu",
+    "rust",
+    "motion-graphics",
+    "remotion",
+    "ffmpeg",
+    "mcp",
+    "ai-agent",
+    "gpu"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "os": [
+    "win32",
+    "darwin",
+    "linux"
+  ],
+  "cpu": [
+    "x64",
+    "arm64"
+  ],
+  "bin": {
+    "oxidereel": "bin/oxidereel.js"
+  },
+  "main": "lib/index.js",
+  "files": [
+    "bin/",
+    "lib/",
+    "scripts/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "postinstall": "node scripts/install.js"
+  }
+}

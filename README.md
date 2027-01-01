@@ -112,11 +112,28 @@ Apples-to-apples test on the exact same **300-frame (10.0 s) 1080p 30 fps 99-par
 
 ## Quickstart
 
+### Install
+
+```bash
+# Rust (crates.io)
+cargo install oxidereel
+
+# Node.js / AI Agents (zero-Rust prebuilt binary launcher)
+npx oxidereel frame examples/demo_film.json 45 -o preview.png
+npx -y oxidereel mcp
+
+# Python (zero-Rust prebuilt binary launcher + Python API)
+pip install oxidereel
+# or: uvx oxidereel frame examples/demo_film.json 45 -o preview.png
+```
+
+Prebuilt single-file binaries for **Windows (`x64`)**, **macOS (`arm64` / `x64`)**, and **Linux (`x64`)** are also attached directly to [GitHub Releases](https://github.com/Lin830326/oxidereel/releases/latest).
+
 ### Prerequisites
 
-- **Rust** 1.80+ (`cargo`, `rustc`)
 - **FFmpeg & FFprobe** on `PATH` (runtime subprocesses only — zero C/FFmpeg dev libraries required to compile)
 - **GPU driver** (Vulkan, DX12, or Metal) or `--fallback-adapter` / `OXIDEREEL_FORCE_FALLBACK_ADAPTER=1` for software rasterization (Mesa Lavapipe / Windows WARP)
+- *(Only if building from source)* **Rust** 1.80+ (`cargo`, `rustc`)
 
 ### Build & Run
 

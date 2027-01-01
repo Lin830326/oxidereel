@@ -1,6 +1,10 @@
 /target/
 __pycache__/
 *.pyc
+packages/pypi/dist/
+packages/pypi/build/
+*.egg-info/
+*.tgz
 *.mp4
 *.png
 *.wav

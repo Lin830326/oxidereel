@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oxidereel"
+version = "0.2.1"
+description = "Code-first headless Rust + wgpu GPU video & motion-graphics engine for AI agents. Zero-dependency Python CLI & API launcher for native prebuilt binaries."
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Lin830326" }]
+requires-python = ">=3.8"
+keywords = ["video", "wgpu", "rust", "motion-graphics", "moviepy", "ffmpeg", "mcp", "ai-agent", "gpu"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Video",
+]
+
+[project.urls]
+Homepage = "https://github.com/Lin830326/oxidereel"
+Repository = "https://github.com/Lin830326/oxidereel"
+Issues = "https://github.com/Lin830326/oxidereel/issues"
+
+[project.scripts]
+oxidereel = "oxidereel.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
