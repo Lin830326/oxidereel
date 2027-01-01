@@ -141,6 +141,18 @@ pub fn parse_and_flatten_svg_path(
             cmd = Some(ch);
             if ch == 'Z' || ch == 'z' {
                 if let Some(mut sp) = cur_subpath.take() {
+                    // Deduplicate redundant closing vertex equal to start point so vertex 0
+                    // gets a proper corner join instead of a zero-length closing segment.
+                    while sp.points.len() >= 2 {
+                        let first = sp.points[0];
+                        let last = *sp.points.last().unwrap();
+                        let d2 = (last[0] - first[0]).powi(2) + (last[1] - first[1]).powi(2);
+                        if d2 < 1e-6 {
+                            sp.points.pop();
+                        } else {
+                            break;
+                        }
+                    }
                     sp.closed = true;
                     subpaths.push(sp);
                 }
@@ -418,6 +430,7 @@ fn flatten_cubic(
     let dy = p3[1] - p0[1];
     let len_sq = dx * dx + dy * dy;
 
+    let mut needs_cusp_subdiv = false;
     let (d1, d2) = if len_sq < 1e-6 {
         let d1 = ((p1[0] - p0[0]).powi(2) + (p1[1] - p0[1]).powi(2)).sqrt();
         let d2 = ((p2[0] - p0[0]).powi(2) + (p2[1] - p0[1]).powi(2)).sqrt();
@@ -426,10 +439,16 @@ fn flatten_cubic(
         let inv_len = 1.0 / len_sq.sqrt();
         let d1 = ((p1[0] - p0[0]) * dy - (p1[1] - p0[1]) * dx).abs() * inv_len;
         let d2 = ((p2[0] - p0[0]) * dy - (p2[1] - p0[1]) * dx).abs() * inv_len;
+        // Guard collinear 180-degree foldback cusps where control points overshoot outside [p0, p3].
+        let proj1 = ((p1[0] - p0[0]) * dx + (p1[1] - p0[1]) * dy) / len_sq;
+        let proj2 = ((p2[0] - p0[0]) * dx + (p2[1] - p0[1]) * dy) / len_sq;
+        if proj1 < -1e-4 || proj1 > 1.0 + 1e-4 || proj2 < -1e-4 || proj2 > 1.0 + 1e-4 {
+            needs_cusp_subdiv = true;
+        }
         (d1, d2)
     };
 
-    if (d1 + d2) <= FLATNESS_TOL || depth >= MAX_SUBDIV_DEPTH {
+    if (!needs_cusp_subdiv && (d1 + d2) <= FLATNESS_TOL) || depth >= MAX_SUBDIV_DEPTH {
         push_unique_point(out, p3);
         return;
     }
@@ -677,9 +696,13 @@ impl<'a> SvgScanner<'a> {
         }
 
         let slice = &self.src[start..self.pos];
-        slice
+        let val = slice
             .parse::<f32>()
-            .map_err(|e| format!("Invalid number '{}' in SVG path: {}", slice, e))
+            .map_err(|e| format!("Invalid number '{}' in SVG path: {}", slice, e))?;
+        if !val.is_finite() {
+            return Err(format!("Non-finite number '{}' in SVG path", slice));
+        }
+        Ok(val)
     }
 }
 
@@ -1168,5 +1191,23 @@ mod tests {
         .unwrap();
         assert_eq!(buf.pixel(50, 50), [255, 255, 255, 255]);
         assert_eq!(buf.pixel(50, 10)[3], 0);
+    }
+
+    #[test]
+    fn closed_path_dedups_closing_vertex_rejects_inf_and_preserves_collinear_cusp() {
+        // Explicit return to start before Z must not create a duplicate closing point.
+        let subpaths = parse_and_flatten_svg_path("M0 0 L10 0 L10 10 L0 0 Z", None, 100, 100).unwrap();
+        assert_eq!(subpaths.len(), 1);
+        assert!(subpaths[0].closed);
+        assert_eq!(subpaths[0].points.len(), 3);
+
+        // Overflowing float ("1e999") must return Err rather than producing Inf/NaN vertices.
+        assert!(parse_and_flatten_svg_path("M 0 0 L 1e999 0", None, 100, 100).is_err());
+
+        // Collinear 180-degree foldback cubic must subdivide past x=10 rather than collapsing.
+        let cusp = parse_and_flatten_svg_path("M 0 50 C 100 50 -100 50 10 50", None, 200, 100).unwrap();
+        assert!(cusp[0].points.len() > 2);
+        let max_x = cusp[0].points.iter().map(|p| p[0]).fold(0.0f32, f32::max);
+        assert!(max_x > 15.0, "collinear cubic cusp should reach beyond x=10, got max_x={max_x}");
     }
 }

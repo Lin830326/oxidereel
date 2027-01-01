@@ -12,6 +12,7 @@ pub struct SubtitleWord {
     pub text: String,
     pub start: f32,
     pub end: f32,
+    pub space_before: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +31,7 @@ pub struct WordHighlight {
     pub active: bool,
     pub spoken: bool,
     pub progress: f32,
+    pub space_before: bool,
 }
 
 pub fn detect_format(content: &str, path_hint: Option<&str>) -> SubtitleFormat {
@@ -80,16 +82,54 @@ fn normalize_lines(content: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_subtitle_markup_tag(inner: &str) -> bool {
+    if inner.is_empty() {
+        return false;
+    }
+    let first = inner.as_bytes()[0];
+    // Reject math expressions like `x < 10 and y > 5` (whitespace after `<`).
+    if first.is_ascii_whitespace() {
+        return false;
+    }
+    // WebVTT inline cue timestamp `<00:01.200>`
+    if first.is_ascii_digit() {
+        return inner.contains(':')
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b':' || b == b'.');
+    }
+    // HTML / WebVTT tag `<b...>, </i>, <c.cyan>, <v Speaker>, <font color="...">, <ruby>, <rt>`
+    let name_part = inner.strip_prefix('/').unwrap_or(inner);
+    let tag_name: &str = name_part
+        .split(|c: char| c.is_ascii_whitespace() || c == '.' || c == '=')
+        .next()
+        .unwrap_or("");
+    matches!(
+        tag_name.to_ascii_lowercase().as_str(),
+        "b" | "i" | "u" | "s" | "c" | "v" | "lang" | "ruby" | "rt" | "font" | "span" | "br"
+    )
+}
+
 fn strip_angle_tags(input: &str) -> String {
+    if !input.contains('<') {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
-    let mut in_tag = false;
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(rel_end) = input[i + 1..].find('>') {
+                let inner = &input[i + 1..i + 1 + rel_end];
+                if is_subtitle_markup_tag(inner) {
+                    i += rel_end + 2;
+                    continue;
+                }
+            }
         }
+        let ch = input[i..].chars().next().expect("non-empty");
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -205,7 +245,13 @@ pub fn parse_vtt(content: &str) -> Result<Vec<SubtitleCue>, String> {
         }
 
         let head = lines[i].trim();
-        if head.starts_with("NOTE") || head.starts_with("STYLE") || head.starts_with("REGION") {
+        let is_vtt_block = |kw: &str| -> bool {
+            head == kw
+                || head
+                    .strip_prefix(kw)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+        };
+        if is_vtt_block("NOTE") || is_vtt_block("STYLE") || is_vtt_block("REGION") {
             while i < lines.len() && !lines[i].trim().is_empty() {
                 i += 1;
             }
@@ -310,6 +356,7 @@ fn extract_ass_karaoke_cs(block: &str) -> Option<u32> {
 
 fn parse_ass_text_and_karaoke(raw_text: &str, cue_start: f32, cue_end: f32) -> (String, Vec<SubtitleWord>) {
     let mut clean = String::with_capacity(raw_text.len());
+    // (raw_segment_text_with_edges, start, end)
     let mut segments: Vec<(String, f32, f32)> = Vec::new();
     let mut has_karaoke = false;
     let mut cursor_t = cue_start;
@@ -320,16 +367,17 @@ fn parse_ass_text_and_karaoke(raw_text: &str, cue_start: f32, cue_end: f32) -> (
                          dur: Option<f32>,
                          cursor: &mut f32,
                          out: &mut Vec<(String, f32, f32)>| {
+        let text = std::mem::take(buf);
         if let Some(d) = dur {
             let start = *cursor;
             let end = (start + d).min(cue_end.max(start));
             *cursor = end;
-            let text = std::mem::take(buf);
-            if !text.trim().is_empty() {
+            if !text.is_empty() {
                 out.push((text, start, end));
             }
-        } else {
-            buf.clear();
+        } else if !text.is_empty() {
+            // Preserve leading text before the first `{\k...}` tag so it never disappears in word_highlight mode.
+            out.push((text, *cursor, *cursor));
         }
     };
 
@@ -375,34 +423,55 @@ fn parse_ass_text_and_karaoke(raw_text: &str, cue_start: f32, cue_end: f32) -> (
     flush_segment(&mut seg_buf, pending_dur, &mut cursor_t, &mut segments);
 
     let words = if has_karaoke {
-        let mut out = Vec::new();
+        let mut out: Vec<SubtitleWord> = Vec::new();
+        let mut prev_ended_with_space = false;
         for (seg_text, start, end) in segments {
+            let starts_with_space = seg_text
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace);
+            let ends_with_space = seg_text
+                .chars()
+                .last()
+                .is_some_and(char::is_whitespace);
             let trimmed = seg_text.trim();
             if trimmed.is_empty() {
+                if !out.is_empty() {
+                    prev_ended_with_space = true;
+                }
                 continue;
             }
             let parts: Vec<&str> = trimmed.split_whitespace().collect();
             if parts.len() <= 1 {
+                let space_before = !out.is_empty() && (prev_ended_with_space || starts_with_space);
                 out.push(SubtitleWord {
                     text: trimmed.to_string(),
                     start,
                     end,
+                    space_before,
                 });
             } else {
                 let total_chars: usize = parts.iter().map(|p| p.chars().count().max(1)).sum();
                 let seg_dur = (end - start).max(0.0);
                 let mut cur = start;
-                for part in parts {
+                for (p_idx, part) in parts.iter().enumerate() {
                     let w = part.chars().count().max(1) as f32 / total_chars as f32;
                     let w_end = cur + seg_dur * w;
+                    let space_before = if p_idx == 0 {
+                        !out.is_empty() && (prev_ended_with_space || starts_with_space)
+                    } else {
+                        true
+                    };
                     out.push(SubtitleWord {
-                        text: part.to_string(),
+                        text: (*part).to_string(),
                         start: cur,
                         end: w_end,
+                        space_before,
                     });
                     cur = w_end;
                 }
             }
+            prev_ended_with_space = ends_with_space;
         }
         out
     } else {
@@ -492,6 +561,7 @@ pub fn compute_word_highlights(cue: &SubtitleCue, t: f32) -> Vec<WordHighlight> 
                     active: t >= w.start && t < w.end,
                     spoken: t >= w.start,
                     progress,
+                    space_before: w.space_before,
                 }
             })
             .collect();
@@ -523,6 +593,7 @@ pub fn compute_word_highlights(cue: &SubtitleCue, t: f32) -> Vec<WordHighlight> 
             active: t >= cursor && t < w_end,
             spoken: t >= cursor,
             progress,
+            space_before: idx > 0,
         });
         cursor = w_end;
     }
@@ -530,15 +601,50 @@ pub fn compute_word_highlights(cue: &SubtitleCue, t: f32) -> Vec<WordHighlight> 
     out
 }
 
+/// Half-open `[start, end)` active cue selection so adjacent cues `[0,2]` and `[2,4]`
+/// never double-draw on their shared boundary `t = 2.0`.
 pub fn active_cues(cues: &[SubtitleCue], t: f32) -> Vec<&SubtitleCue> {
     cues.iter()
-        .filter(|c| t >= c.start && t <= c.end)
+        .filter(|c| t >= c.start && (t < c.end || (c.end == c.start && (t - c.start).abs() < 1e-5)))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_open_boundary_math_angles_vtt_ids_and_karaoke_spacing() {
+        // Adjacent cues [0,2] and [2,4] must NOT overlap at t=2.0.
+        let srt = "1\n00:00:00,000 --> 00:00:02,000\nx < 10 and y > 5 <b>ok</b>\n\n2\n00:00:02,000 --> 00:00:04,000\nSecond\n";
+        let cues = parse_srt(srt).unwrap();
+        assert_eq!(cues[0].text, "x < 10 and y > 5 ok");
+        let at_2 = active_cues(&cues, 2.0);
+        assert_eq!(at_2.len(), 1);
+        assert_eq!(at_2[0].text, "Second");
+
+        // VTT cue identifier named NOTEBOOK must not be dropped as a NOTE block.
+        let vtt = "WEBVTT\n\nNOTE this is a comment\n\nNOTEBOOK\n00:00.000 --> 00:01.000\nKeep me <00:00.500>now\n";
+        let vcues = parse_vtt(vtt).unwrap();
+        assert_eq!(vcues.len(), 1);
+        assert_eq!(vcues[0].text, "Keep me now");
+
+        // ASS karaoke preserves leading text and joins syllables / CJK without phantom spaces.
+        let ass = "[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:00.00,0:00:03.00,Default,,0,0,0,,Lead: {\\k20}Hel{\\k30}lo {\\k20}\u{4F60}{\\k30}\u{597D}\n";
+        let acues = parse_ass(ass).unwrap();
+        assert_eq!(acues.len(), 1);
+        let words = &acues[0].words;
+        assert_eq!(words.len(), 5);
+        assert_eq!(words[0].text, "Lead:");
+        assert_eq!(words[1].text, "Hel");
+        assert!(words[1].space_before);
+        assert_eq!(words[2].text, "lo");
+        assert!(!words[2].space_before);
+        assert_eq!(words[3].text, "\u{4F60}");
+        assert!(words[3].space_before);
+        assert_eq!(words[4].text, "\u{597D}");
+        assert!(!words[4].space_before);
+    }
 
     #[test]
     fn huge_karaoke_tags_saturate_without_overflow() {

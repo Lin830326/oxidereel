@@ -90,6 +90,7 @@ pub(super) struct StageBGpuState {
     static_bytes: usize,
     layer_raster_cache: BoundedRasterCache,
     code_card_strip_cache: HashMap<u64, Option<PreRenderedCodeCard>>,
+    code_text_cache: HashMap<std::path::PathBuf, ((u64, u128), String)>,
 }
 
 impl StageBGpuState {
@@ -902,9 +903,23 @@ impl StageBGpuState {
                     text.clone()
                 } else if let Some(ref rel) = code_path {
                     let path = spec.resolve_path(rel);
-                    std::fs::read_to_string(&path).map_err(|e| {
-                        format!("Failed to read code_card source '{}': {e}", path.display())
-                    })?
+                    let stamp = media::file_stamp(&path);
+                    let hit = self
+                        .code_text_cache
+                        .get(&path)
+                        .and_then(|(s, txt)| (*s == stamp && stamp != (0, 0)).then(|| txt.clone()));
+                    if let Some(cached) = hit {
+                        cached
+                    } else {
+                        let loaded = std::fs::read_to_string(&path).map_err(|e| {
+                            format!("Failed to read code_card source '{}': {e}", path.display())
+                        })?;
+                        if self.code_text_cache.len() >= 16 {
+                            self.code_text_cache.clear();
+                        }
+                        self.code_text_cache.insert(path, (stamp, loaded.clone()));
+                        loaded
+                    }
                 } else {
                     String::new()
                 };
@@ -1065,8 +1080,21 @@ impl StageBGpuState {
                 lw.hash(&mut hasher);
                 lh.hash(&mut hasher);
                 blur_rad.hash(&mut hasher);
-                if let Ok(s) = serde_json::to_string(paths) {
-                    s.hash(&mut hasher);
+                paths.len().hash(&mut hasher);
+                for vp in paths {
+                    vp.d.hash(&mut hasher);
+                    vp.fill.hash(&mut hasher);
+                    vp.stroke.hash(&mut hasher);
+                    vp.stroke_width.to_bits().hash(&mut hasher);
+                    (vp.fill_rule as u8).hash(&mut hasher);
+                    if let Some(vb) = vp.viewbox {
+                        1u8.hash(&mut hasher);
+                        for v in vb {
+                            v.to_bits().hash(&mut hasher);
+                        }
+                    } else {
+                        0u8.hash(&mut hasher);
+                    }
                 }
                 let cache_key = hasher.finish();
                 if self.static_cache.contains_key(&cache_key) {
@@ -1543,6 +1571,7 @@ pub(super) fn create_stage_b_pipeline(device: &wgpu::Device, initial_src_cap: u6
             MAX_RASTER_CACHE_BYTES,
         ),
         code_card_strip_cache: HashMap::new(),
+        code_text_cache: HashMap::new(),
     }
 }
 

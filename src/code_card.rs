@@ -196,15 +196,29 @@ impl Lang {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MultiLineStr {
+    TripleDouble,
+    TripleSingle,
+    Backtick,
+    RustRaw(usize),
+}
+
+#[derive(Default)]
+struct LexerState {
+    block_comment_depth: usize,
+    multiline_str: Option<MultiLineStr>,
+}
+
 /// Tokenize source code into per-line syntax token lists.
 pub fn tokenize_lines(code: &str, language: &str) -> Vec<Vec<Token>> {
     let lang = Lang::parse(language);
     let mut result = Vec::new();
-    let mut in_block_comment = false;
+    let mut state = LexerState::default();
 
     for raw_line in code.split('\n') {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let tokens = tokenize_single_line(line, lang, &mut in_block_comment);
+        let tokens = tokenize_single_line(line, lang, &mut state);
         result.push(tokens);
     }
     if result.is_empty() {
@@ -213,24 +227,99 @@ pub fn tokenize_lines(code: &str, language: &str) -> Vec<Vec<Token>> {
     result
 }
 
-fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> Vec<Token> {
+fn match_raw_closing(chars: &[char], idx: usize, hashes: usize) -> Option<usize> {
+    if chars.get(idx) != Some(&'"') {
+        return None;
+    }
+    if idx + 1 + hashes > chars.len() {
+        return None;
+    }
+    for k in 0..hashes {
+        if chars[idx + 1 + k] != '#' {
+            return None;
+        }
+    }
+    Some(idx + 1 + hashes)
+}
+
+fn tokenize_single_line(line: &str, lang: Lang, state: &mut LexerState) -> Vec<Token> {
     let mut tokens = Vec::new();
     let chars: Vec<char> = line.chars().collect();
     let n = chars.len();
     let mut i = 0usize;
+    let nested_comments = matches!(lang, Lang::Rust | Lang::Wgsl);
 
     while i < n {
-        if *in_block_comment {
+        if state.block_comment_depth > 0 {
             let start = i;
             while i < n {
+                if nested_comments && chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    state.block_comment_depth += 1;
+                    i += 2;
+                    continue;
+                }
                 if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
                     i += 2;
-                    *in_block_comment = false;
-                    break;
+                    state.block_comment_depth -= 1;
+                    if state.block_comment_depth == 0 {
+                        break;
+                    }
+                    continue;
                 }
                 i += 1;
             }
             push_token(&mut tokens, TokenKind::Comment, &chars[start..i]);
+            continue;
+        }
+
+        if let Some(ml) = state.multiline_str {
+            let start = i;
+            while i < n {
+                match ml {
+                    MultiLineStr::TripleDouble => {
+                        if chars[i] == '\\' && i + 1 < n {
+                            i += 2;
+                            continue;
+                        }
+                        if i + 2 < n && chars[i] == '"' && chars[i + 1] == '"' && chars[i + 2] == '"' {
+                            i += 3;
+                            state.multiline_str = None;
+                            break;
+                        }
+                    }
+                    MultiLineStr::TripleSingle => {
+                        if chars[i] == '\\' && i + 1 < n {
+                            i += 2;
+                            continue;
+                        }
+                        if i + 2 < n && chars[i] == '\'' && chars[i + 1] == '\'' && chars[i + 2] == '\'' {
+                            i += 3;
+                            state.multiline_str = None;
+                            break;
+                        }
+                    }
+                    MultiLineStr::Backtick => {
+                        if chars[i] == '\\' && i + 1 < n {
+                            i += 2;
+                            continue;
+                        }
+                        if chars[i] == '`' {
+                            i += 1;
+                            state.multiline_str = None;
+                            break;
+                        }
+                    }
+                    MultiLineStr::RustRaw(hashes) => {
+                        if let Some(end_idx) = match_raw_closing(&chars, i, hashes) {
+                            i = end_idx;
+                            state.multiline_str = None;
+                            break;
+                        }
+                    }
+                }
+                i += 1;
+            }
+            push_token(&mut tokens, TokenKind::String, &chars[start..i]);
             continue;
         }
 
@@ -260,7 +349,7 @@ fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> 
             break;
         }
 
-        // Block comments
+        // Block comments (supporting nested `/* /* */ */` in Rust/WGSL)
         if matches!(lang, Lang::Rust | Lang::TsJs | Lang::Wgsl | Lang::Generic)
             && ch == '/'
             && i + 1 < n
@@ -268,16 +357,86 @@ fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> 
         {
             let start = i;
             i += 2;
-            *in_block_comment = true;
+            state.block_comment_depth = 1;
             while i < n {
+                if nested_comments && chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    state.block_comment_depth += 1;
+                    i += 2;
+                    continue;
+                }
                 if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
                     i += 2;
-                    *in_block_comment = false;
-                    break;
+                    state.block_comment_depth -= 1;
+                    if state.block_comment_depth == 0 {
+                        break;
+                    }
+                    continue;
                 }
                 i += 1;
             }
             push_token(&mut tokens, TokenKind::Comment, &chars[start..i]);
+            continue;
+        }
+
+        // Rust raw string literals `r"..."`, `r#"..."#`, `br#"..."#`
+        if lang == Lang::Rust && (ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r')) {
+            let start = i;
+            let mut j = if ch == 'b' { i + 2 } else { i + 1 };
+            let mut hashes = 0usize;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && chars[j] == '"' {
+                i = j + 1;
+                let mut closed = false;
+                while i < n {
+                    if let Some(end_idx) = match_raw_closing(&chars, i, hashes) {
+                        i = end_idx;
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    state.multiline_str = Some(MultiLineStr::RustRaw(hashes));
+                }
+                push_token(&mut tokens, TokenKind::String, &chars[start..i]);
+                continue;
+            }
+        }
+
+        // Python triple-quoted multi-line strings (`"""` / `'''`)
+        if lang == Lang::Python
+            && i + 2 < n
+            && ((ch == '"' && chars[i + 1] == '"' && chars[i + 2] == '"')
+                || (ch == '\'' && chars[i + 1] == '\'' && chars[i + 2] == '\''))
+        {
+            let start = i;
+            let ml = if ch == '"' {
+                MultiLineStr::TripleDouble
+            } else {
+                MultiLineStr::TripleSingle
+            };
+            let q = ch;
+            i += 3;
+            let mut closed = false;
+            while i < n {
+                if chars[i] == '\\' && i + 1 < n {
+                    i += 2;
+                    continue;
+                }
+                if i + 2 < n && chars[i] == q && chars[i + 1] == q && chars[i + 2] == q {
+                    i += 3;
+                    closed = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !closed {
+                state.multiline_str = Some(ml);
+            }
+            push_token(&mut tokens, TokenKind::String, &chars[start..i]);
             continue;
         }
 
@@ -341,11 +500,12 @@ fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> 
             continue;
         }
 
-        // String literals (double, single, backtick)
+        // String literals (double, single, multi-line backtick)
         if ch == '"' || ch == '`' || (ch == '\'' && !is_rust_lifetime(&chars, i, lang)) {
             let quote = ch;
             let start = i;
             i += 1;
+            let mut closed = false;
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
                     i += 2;
@@ -353,9 +513,13 @@ fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> 
                 }
                 if chars[i] == quote {
                     i += 1;
+                    closed = true;
                     break;
                 }
                 i += 1;
+            }
+            if quote == '`' && !closed {
+                state.multiline_str = Some(MultiLineStr::Backtick);
             }
             // In JSON, quoted keys followed by `:` are colored as Type for visual hierarchy.
             let kind = if lang == Lang::Json {
@@ -386,7 +550,7 @@ fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> 
             continue;
         }
 
-        // Numbers
+        // Numbers (does not swallow `0..10`, `1.0.max()`, `42.to_string()`, or `0x1e-1`)
         if ch.is_ascii_digit()
             || (ch == '.' && i + 1 < n && chars[i + 1].is_ascii_digit())
             || (lang == Lang::Json && ch == '-' && i + 1 < n && chars[i + 1].is_ascii_digit())
@@ -395,15 +559,67 @@ fn tokenize_single_line(line: &str, lang: Lang, in_block_comment: &mut bool) -> 
             if chars[i] == '-' {
                 i += 1;
             }
-            while i < n
-                && (chars[i].is_ascii_alphanumeric()
-                    || chars[i] == '_'
-                    || chars[i] == '.'
-                    || ((chars[i] == '+' || chars[i] == '-')
-                        && i > start
-                        && (chars[i - 1] == 'e' || chars[i - 1] == 'E')))
+            if i + 1 < n
+                && chars[i] == '0'
+                && matches!(chars[i + 1], 'x' | 'X' | 'b' | 'B' | 'o' | 'O')
             {
-                i += 1;
+                let radix = chars[i + 1].to_ascii_lowercase();
+                i += 2;
+                while i < n {
+                    let c = chars[i];
+                    let ok = match radix {
+                        'x' => c.is_ascii_hexdigit() || c == '_',
+                        'b' => c == '0' || c == '1' || c == '_',
+                        'o' => ('0'..='7').contains(&c) || c == '_',
+                        _ => false,
+                    };
+                    if ok {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                // Optional integer suffix like `u32`, `usize`, `i64`
+                if i < n && matches!(chars[i], 'u' | 'i') {
+                    while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+            } else {
+                while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                    i += 1;
+                }
+                // Consume fractional decimal point ONLY when followed by a digit (never `..` or `.method()`).
+                if i + 1 < n && chars[i] == '.' && chars[i + 1].is_ascii_digit() {
+                    i += 1;
+                    while i < n && (chars[i].is_ascii_digit() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
+                // Optional scientific exponent `e`/`E` followed by optional sign and digits.
+                if i < n && (chars[i] == 'e' || chars[i] == 'E') {
+                    let exp_start = i;
+                    let mut j = i + 1;
+                    if j < n && (chars[j] == '+' || chars[j] == '-') {
+                        j += 1;
+                    }
+                    let mut has_exp_digits = false;
+                    while j < n && (chars[j].is_ascii_digit() || chars[j] == '_') {
+                        has_exp_digits = true;
+                        j += 1;
+                    }
+                    if has_exp_digits {
+                        i = j;
+                    } else {
+                        i = exp_start;
+                    }
+                }
+                // Optional numeric type suffix (`f32`, `u64`, `usize`, etc.)
+                if i < n && chars[i].is_ascii_alphabetic() {
+                    while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                        i += 1;
+                    }
+                }
             }
             push_token(&mut tokens, TokenKind::Number, &chars[start..i]);
             continue;
@@ -1080,16 +1296,24 @@ fn draw_code_line_row(
         let pill_y0 = row_y + (layout.line_h - pill_h) * 0.5;
         let pill_r = pill_h * 0.5;
         let pill_pad_x = (layout.font_size * 0.55).max(8.0);
+        const BADGE_GAP: f32 = 8.0;
+
+        let pill_widths: Vec<f32> = line_badges
+            .iter()
+            .map(|b| {
+                measure_text_mono(&b.text, primary, fallbacks, badge_scale, badge_cell_w)
+                    + pill_pad_x * 2.0
+            })
+            .collect();
+        let total_badges_w: f32 = pill_widths.iter().sum::<f32>()
+            + BADGE_GAP * (pill_widths.len().saturating_sub(1) as f32);
+        let right_limit = width - layout.pad;
         let mut next_x = (cursor_x + 18.0).max(layout.code_x0 + 18.0);
+        if next_x + total_badges_w > right_limit {
+            next_x = (right_limit - total_badges_w).max(layout.code_x0);
+        }
 
-        for badge in line_badges {
-            let text_w =
-                measure_text_mono(&badge.text, primary, fallbacks, badge_scale, badge_cell_w);
-            let pill_w = text_w + pill_pad_x * 2.0;
-            if next_x + pill_w > width - layout.pad {
-                next_x = (width - layout.pad - pill_w).max(layout.code_x0);
-            }
-
+        for (badge, pill_w) in line_badges.iter().zip(pill_widths.iter().copied()) {
             let bg_rgb = badge.color.unwrap_or(layout.theme.default_badge_bg);
             draw_aa_rounded_pill(
                 canvas,
@@ -1516,12 +1740,16 @@ fn draw_aa_rounded_pill(
 
 fn is_wide_glyph(ch: char) -> bool {
     let cp = ch as u32;
+    // Exclude half-width katakana and half-width forms (0xFF61..=0xFFDC, 0xFFE8..=0xFFEE).
     (0x3000..=0x30FF).contains(&cp)
         || (0x3400..=0x4DBF).contains(&cp)
         || (0x4E00..=0x9FFF).contains(&cp)
         || (0xAC00..=0xD7AF).contains(&cp)
         || (0xF900..=0xFAFF).contains(&cp)
-        || (0xFF00..=0xFFEF).contains(&cp)
+        || (0xFF01..=0xFF60).contains(&cp)
+        || (0xFFE0..=0xFFE6).contains(&cp)
+        || (0x2600..=0x27BF).contains(&cp)
+        || (0x1F300..=0x1FAFF).contains(&cp)
 }
 
 fn pick_font_for_char<'a>(
@@ -1658,6 +1886,57 @@ mod tests {
         assert!(lines[4]
             .iter()
             .any(|t| t.kind == TokenKind::Number && t.text == "42"));
+    }
+
+    #[test]
+    fn lexer_handles_ranges_methods_hex_raw_strings_nested_comments_and_glyph_widths() {
+        let code = "/* outer /* inner */ still */\nlet r = 0..10;\nlet m = 1.0.max(2.0);\nlet s = 42.to_string();\nlet h = 0x1e-1;\nlet raw = r#\"line1\nline2\"#;";
+        let lines = tokenize_lines(code, "rust");
+        assert_eq!(lines[0].len(), 1);
+        assert_eq!(lines[0][0].kind, TokenKind::Comment);
+
+        // `0..10` must tokenize as Number("0"), Punct/Plain(".."), Number("10")
+        let nums_l1: Vec<&str> = lines[1]
+            .iter()
+            .filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(nums_l1, vec!["0", "10"]);
+
+        // `1.0.max(2.0)` -> numbers "1.0" and "2.0", function "max"
+        let nums_l2: Vec<&str> = lines[2]
+            .iter()
+            .filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(nums_l2, vec!["1.0", "2.0"]);
+        assert!(lines[2]
+            .iter()
+            .any(|t| t.kind == TokenKind::Function && t.text == "max"));
+
+        // `42.to_string()` -> number "42", function "to_string"
+        assert!(lines[3]
+            .iter()
+            .any(|t| t.kind == TokenKind::Number && t.text == "42"));
+        assert!(lines[3]
+            .iter()
+            .any(|t| t.kind == TokenKind::Function && t.text == "to_string"));
+
+        // `0x1e-1` -> numbers "0x1e" and "1"
+        let nums_l4: Vec<&str> = lines[4]
+            .iter()
+            .filter(|t| t.kind == TokenKind::Number)
+            .map(|t| t.text.as_str())
+            .collect();
+        assert_eq!(nums_l4, vec!["0x1e", "1"]);
+
+        // Multi-line raw string spans lines 5 and 6
+        assert!(lines[5].iter().any(|t| t.kind == TokenKind::String));
+        assert!(lines[6].iter().any(|t| t.kind == TokenKind::String));
+
+        // Half-width katakana is narrow; Emoji is wide.
+        assert!(!is_wide_glyph('\u{FF71}'));
+        assert!(is_wide_glyph('\u{1F680}'));
     }
 
     #[test]

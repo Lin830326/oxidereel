@@ -405,7 +405,17 @@ impl OverlayState {
         }
 
         let sub_primary = film_font_ref.as_ref().unwrap_or(&default_font);
+        let mut y_slots: HashMap<i32, usize> = HashMap::new();
         for item in active_cues {
+            let bucket = (item.track.y * 100.0).round() as i32;
+            let slot = *y_slots.get(&bucket).unwrap_or(&0);
+            y_slots.insert(bucket, slot + 1);
+            let stack_dy = if slot == 0 {
+                0.0
+            } else {
+                (slot as f32) * (item.track.font_size.max(8.0) * 1.65) / (height.max(1) as f32)
+            };
+            let eff_y = (item.track.y - stack_dy).clamp(0.05, 0.98);
             rasterize_subtitle_cue(
                 &mut self.overlay_cpu,
                 width,
@@ -415,6 +425,7 @@ impl OverlayState {
                 item.track,
                 &item.cue,
                 item.time,
+                eff_y,
             );
         }
 
@@ -760,6 +771,7 @@ fn rasterize_subtitle_cue(
     track: &SubtitleTrackSpec,
     cue: &SubtitleCue,
     t: f32,
+    eff_y: f32,
 ) {
     let scale = PxScale::from(track.font_size.max(8.0));
     let max_width_px = track
@@ -769,12 +781,12 @@ fn rasterize_subtitle_cue(
     if !track.word_highlight {
         let lines = wrap_text_lines(&cue.text, primary, fallbacks, scale, 0.0, max_width_px);
         if let Some(bg) = track.bg_color {
-            draw_subtitle_bg_box(buf, width, height, primary, fallbacks, scale, &lines, track.y, bg);
+            draw_subtitle_bg_box(buf, width, height, primary, fallbacks, scale, &lines, eff_y, bg);
         }
         let ov = TextOverlay {
             text: cue.text.clone(),
             x: 0.5,
-            y: track.y,
+            y: eff_y,
             size: track.font_size,
             color: track.color,
             align: TextAlign::Center,
@@ -796,21 +808,25 @@ fn rasterize_subtitle_cue(
     };
     let limit = max_width_px.unwrap_or(width as f32 * 0.9);
 
-    // Group words into wrapped lines
-    let mut lines: Vec<Vec<(String, bool)>> = Vec::new();
-    let mut cur_line: Vec<(String, bool)> = Vec::new();
+    // Group words into wrapped lines preserving exact inter-token spacing (syllables & CJK).
+    let mut lines: Vec<Vec<(String, bool, bool)>> = Vec::new();
+    let mut cur_line: Vec<(String, bool, bool)> = Vec::new();
     let mut cur_w = 0.0f32;
 
     for w in &word_states {
         let w_px = measure_line_width(&w.text, primary, fallbacks, scale, 0.0);
-        let gap = if cur_line.is_empty() { 0.0 } else { space_w };
+        let gap = if cur_line.is_empty() || !w.space_before {
+            0.0
+        } else {
+            space_w
+        };
         if !cur_line.is_empty() && cur_w + gap + w_px > limit {
             lines.push(std::mem::take(&mut cur_line));
             cur_w = 0.0;
         }
-        let gap_now = if cur_line.is_empty() { 0.0 } else { space_w };
-        cur_w += gap_now + w_px;
-        cur_line.push((w.text.clone(), w.active || w.spoken));
+        let need_space = !cur_line.is_empty() && w.space_before;
+        cur_w += if need_space { space_w } else { 0.0 } + w_px;
+        cur_line.push((w.text.clone(), w.active || w.spoken, need_space));
     }
     if !cur_line.is_empty() {
         lines.push(cur_line);
@@ -819,10 +835,14 @@ fn rasterize_subtitle_cue(
     let plain_lines: Vec<String> = lines
         .iter()
         .map(|l| {
-            l.iter()
-                .map(|(txt, _)| txt.as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
+            let mut s = String::new();
+            for (txt, _, sp) in l {
+                if *sp {
+                    s.push(' ');
+                }
+                s.push_str(txt);
+            }
+            s
         })
         .collect();
 
@@ -835,7 +855,7 @@ fn rasterize_subtitle_cue(
             fallbacks,
             scale,
             &plain_lines,
-            track.y,
+            eff_y,
             bg,
         );
     }
@@ -843,7 +863,7 @@ fn rasterize_subtitle_cue(
     let scaled_primary = primary.as_scaled(scale);
     let line_step = track.font_size * 1.25;
     let total_h = (lines.len().saturating_sub(1) as f32) * line_step;
-    let first_baseline = track.y * height as f32 - total_h * 0.5 + scaled_primary.ascent() * 0.35;
+    let first_baseline = eff_y * height as f32 - total_h * 0.5 + scaled_primary.ascent() * 0.35;
 
     for (line_idx, words) in lines.iter().enumerate() {
         let line_str = &plain_lines[line_idx];
@@ -851,8 +871,8 @@ fn rasterize_subtitle_cue(
         let mut cursor_x = (width as f32) * 0.5 - line_w * 0.5;
         let baseline_y = first_baseline + (line_idx as f32) * line_step;
 
-        for (w_idx, (word_txt, highlighted)) in words.iter().enumerate() {
-            if w_idx > 0 {
+        for (word_txt, highlighted, need_space) in words {
+            if *need_space {
                 cursor_x += space_w;
             }
             let color = if *highlighted {
