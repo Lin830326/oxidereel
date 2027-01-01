@@ -78,7 +78,7 @@ jobs:
           cp LICENSE README.md staging/
           chmod +x staging/oxidereel
           tar -C staging -czf "dist/${NAME}" oxidereel LICENSE README.md
-          shasum -a 256 "dist/${NAME}" > "dist/${NAME}.sha256"
+          (cd dist && shasum -a 256 "${NAME}" > "${NAME}.sha256")
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -113,6 +113,7 @@ jobs:
       - name: Combine SHA256SUMS and upload to GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ github.event.inputs.tag }}"
@@ -120,8 +121,8 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
           fi
           cat all-dist/*.sha256 > all-dist/SHA256SUMS.txt
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --clobber
+          if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" --repo "${GH_REPO}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --clobber
           else
-            gh release create "${TAG}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --title "OxideReel ${TAG}" --generate-notes
+            gh release create "${TAG}" --repo "${GH_REPO}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --title "OxideReel ${TAG}" --generate-notes
           fi
