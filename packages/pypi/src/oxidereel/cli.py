@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
+import re
+import shutil
 import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
+import urllib.parse
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -15,6 +20,7 @@ from typing import Dict, Optional, Sequence, Tuple
 
 VERSION = "0.2.1"
 REPO = "Lin830326/oxidereel"
+_SHA256_LINE_RE = re.compile(r"^([a-fA-F0-9]{64})\s+\*?(.+)$")
 
 
 def resolve_target() -> Tuple[str, str, str]:
@@ -50,11 +56,91 @@ def _cache_dir() -> Path:
     return base / "oxidereel" / f"v{VERSION}"
 
 
+def _assert_http_url(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("https", "http"):
+        raise RuntimeError(
+            f"Unsupported URL scheme '{parsed.scheme}' in '{url}' (only https/http allowed)"
+        )
+    return url
+
+
+def _download_file(url: str, dest_path: Path) -> None:
+    _assert_http_url(url)
+    req = urllib.request.Request(url, headers={"User-Agent": f"oxidereel-pypi/{VERSION}"})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        expected_len = resp.headers.get("Content-Length")
+        received = 0
+        with dest_path.open("wb") as out_f:
+            while True:
+                chunk = resp.read(1 << 16)
+                if not chunk:
+                    break
+                out_f.write(chunk)
+                received += len(chunk)
+        if expected_len is not None and expected_len.isdigit() and received != int(expected_len):
+            raise RuntimeError(
+                f"Truncated download for {url}: got {received} bytes, expected {expected_len}"
+            )
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1 << 16)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def _parse_checksum(sums_text: str, archive_name: str) -> Optional[str]:
+    for raw_line in sums_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = _SHA256_LINE_RE.match(line)
+        if not m:
+            continue
+        if Path(m.group(2).strip()).name == archive_name:
+            return m.group(1).lower()
+    return None
+
+
+def _safe_extract_zip(archive_path: Path, extract_dir: Path) -> None:
+    root = extract_dir.resolve()
+    with zipfile.ZipFile(archive_path, "r") as zf:
+        for info in zf.infolist():
+            member_path = (root / info.filename).resolve()
+            if member_path != root and root not in member_path.parents:
+                raise RuntimeError(f"Blocked unsafe ZIP entry path: {info.filename}")
+        zf.extractall(root)
+
+
+def _safe_extract_tar(archive_path: Path, extract_dir: Path) -> None:
+    root = extract_dir.resolve()
+    with tarfile.open(archive_path, "r:gz") as tf:
+        for member in tf.getmembers():
+            if member.issym() or member.islnk():
+                raise RuntimeError(f"Blocked link entry in tar archive: {member.name}")
+            member_path = (root / member.name).resolve()
+            if member_path != root and root not in member_path.parents:
+                raise RuntimeError(f"Blocked unsafe tar entry path: {member.name}")
+        if sys.version_info >= (3, 12):
+            tf.extractall(root, filter="data")
+        else:
+            tf.extractall(root)
+
+
 def ensure_binary() -> Path:
-    """Return path to the cached native OxideReel binary, downloading it on first run."""
+    """Return path to the cached native OxideReel binary, downloading & verifying it on first run."""
     env_bin = os.environ.get("OXIDEREEL_BIN")
-    if env_bin and Path(env_bin).is_file():
-        return Path(env_bin)
+    if env_bin:
+        p = Path(env_bin)
+        if not p.is_file():
+            raise RuntimeError(f"OXIDEREEL_BIN does not point to an existing file: '{env_bin}'")
+        return p
 
     triple, archive_ext, bin_name = resolve_target()
     dest_dir = _cache_dir()
@@ -69,41 +155,52 @@ def ensure_binary() -> Path:
         f"https://github.com/{REPO}/releases/download/v{VERSION}",
     ).rstrip("/")
     url = f"{base_url}/{archive_name}"
-    archive_path = dest_dir / archive_name
-    tmp_path = dest_dir / f"{archive_name}.part"
 
-    # Write status strictly to stderr so stdout remains clean for `oxidereel mcp` stdio JSON-RPC.
-    sys.stderr.write(f"[oxidereel] Downloading prebuilt binary {archive_name}...\n")
-    sys.stderr.flush()
-
-    req = urllib.request.Request(url, headers={"User-Agent": f"oxidereel-pypi/{VERSION}"})
-    with urllib.request.urlopen(req, timeout=120) as resp, tmp_path.open("wb") as out_f:
-        while True:
-            chunk = resp.read(1 << 16)
-            if not chunk:
-                break
-            out_f.write(chunk)
-    tmp_path.replace(archive_path)
-
-    if archive_ext == "zip":
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            zf.extractall(dest_dir)
-    else:
-        with tarfile.open(archive_path, "r:gz") as tf:
-            tf.extractall(dest_dir)
-
+    stage_dir = Path(tempfile.mkdtemp(prefix=f".tmp-{os.getpid()}-", dir=str(dest_dir)))
     try:
-        archive_path.unlink()
-    except OSError:
-        pass
+        archive_path = stage_dir / archive_name
 
-    if not bin_path.is_file():
-        raise RuntimeError(f"Expected binary '{bin_path}' missing after extraction")
+        # Write status strictly to stderr so stdout remains clean for `oxidereel mcp` stdio JSON-RPC.
+        sys.stderr.write(f"[oxidereel] Downloading prebuilt binary {archive_name}...\n")
+        sys.stderr.flush()
+        _download_file(url, archive_path)
 
-    if os.name != "nt":
-        bin_path.chmod(bin_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if os.environ.get("OXIDEREEL_SKIP_CHECKSUM") != "1":
+            sums_path = stage_dir / "SHA256SUMS.txt"
+            _download_file(f"{base_url}/SHA256SUMS.txt", sums_path)
+            expected = _parse_checksum(sums_path.read_text(encoding="utf-8"), archive_name)
+            if not expected:
+                raise RuntimeError(f"Checksum entry for '{archive_name}' not found in SHA256SUMS.txt")
+            actual = _sha256_file(archive_path)
+            if actual != expected:
+                raise RuntimeError(
+                    f"SHA-256 mismatch for {archive_name}: expected {expected}, got {actual}"
+                )
 
-    return bin_path
+        extract_dir = stage_dir / "extracted"
+        extract_dir.mkdir(parents=True, exist_ok=True)
+        if archive_ext == "zip":
+            _safe_extract_zip(archive_path, extract_dir)
+        else:
+            _safe_extract_tar(archive_path, extract_dir)
+
+        staged_bin = extract_dir / bin_name
+        if not staged_bin.is_file():
+            raise RuntimeError(f"Expected binary '{bin_name}' missing after extraction")
+
+        if os.name != "nt":
+            staged_bin.chmod(
+                staged_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            )
+
+        try:
+            os.replace(staged_bin, bin_path)
+        except OSError:
+            if not bin_path.is_file():
+                raise
+        return bin_path
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def run(args: Sequence[str], check: bool = True) -> subprocess.CompletedProcess:
@@ -148,6 +245,8 @@ def main() -> None:
         bin_path = ensure_binary()
         proc = subprocess.run([str(bin_path), *sys.argv[1:]])
         sys.exit(proc.returncode)
+    except KeyboardInterrupt:
+        sys.exit(130)
     except Exception as exc:
         sys.stderr.write(f"[oxidereel] {exc}\n")
         sys.exit(1)

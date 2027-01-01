@@ -7,12 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag to attach prebuilt binaries to (e.g. v0.2.1)"
+        description: "Existing release tag to attach prebuilt binaries to (e.g. v0.2.2)"
         required: true
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -36,7 +36,7 @@ jobs:
             target: x86_64-apple-darwin
             archive: tar.gz
             ext: ""
-          - os: ubuntu-latest
+          - os: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
             ext: ""
@@ -45,11 +45,18 @@ jobs:
       - name: Determine release tag
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
@@ -70,11 +77,13 @@ jobs:
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          NAME="oxidereel-${TAG}-${{ matrix.target }}.tar.gz"
+          NAME="oxidereel-${RELEASE_TAG}-${TARGET_TRIPLE}.tar.gz"
           mkdir -p dist staging
-          cp "target/${{ matrix.target }}/release/oxidereel" staging/oxidereel
+          cp "target/${TARGET_TRIPLE}/release/oxidereel" staging/oxidereel
           cp LICENSE README.md staging/
           chmod +x staging/oxidereel
           tar -C staging -czf "dist/${NAME}" oxidereel LICENSE README.md
@@ -83,15 +92,17 @@ jobs:
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
         shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_TRIPLE: ${{ matrix.target }}
         run: |
-          $tag = "${{ steps.meta.outputs.tag }}"
-          $name = "oxidereel-$tag-${{ matrix.target }}.zip"
+          $name = "oxidereel-$($env:RELEASE_TAG)-$($env:TARGET_TRIPLE).zip"
           New-Item -ItemType Directory -Force -Path dist, staging | Out-Null
-          Copy-Item "target\${{ matrix.target }}\release\oxidereel.exe" "staging\oxidereel.exe"
+          Copy-Item "target\$($env:TARGET_TRIPLE)\release\oxidereel.exe" "staging\oxidereel.exe"
           Copy-Item LICENSE, README.md "staging\"
           Compress-Archive -Path "staging\*" -DestinationPath "dist\$name" -Force
           $hash = (Get-FileHash "dist\$name" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name" | Out-File -Encoding ascii "dist\$name.sha256"
+          [System.IO.File]::WriteAllText((Join-Path (Resolve-Path dist) "$name.sha256"), "$hash  $name`n", [System.Text.UTF8Encoding]::new($false))
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -103,6 +114,8 @@ jobs:
     name: Attach Binaries to GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all build artifacts
         uses: actions/download-artifact@v4
@@ -114,13 +127,19 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ github.event.inputs.tag }}"
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            TAG="${INPUT_TAG}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          cat all-dist/*.sha256 > all-dist/SHA256SUMS.txt
+          if ! [[ "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "Invalid release tag format: ${TAG}" >&2
+            exit 1
+          fi
+          cat all-dist/*.sha256 | tr -d '\r' | LC_ALL=C sort -k2 > all-dist/SHA256SUMS.txt
           if gh release view "${TAG}" --repo "${GH_REPO}" >/dev/null 2>&1; then
             gh release upload "${TAG}" --repo "${GH_REPO}" all-dist/*.zip all-dist/*.tar.gz all-dist/SHA256SUMS.txt --clobber
           else

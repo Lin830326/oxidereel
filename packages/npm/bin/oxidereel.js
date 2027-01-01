@@ -11,6 +11,17 @@ const { ensureBinary } = require("../lib/index.js");
       stdio: "inherit",
       windowsHide: false,
     });
+
+    const forwardSignal = (sig) => {
+      if (!child.killed) {
+        try {
+          child.kill(sig);
+        } catch (_) {}
+      }
+    };
+    process.on("SIGINT", () => forwardSignal("SIGINT"));
+    process.on("SIGTERM", () => forwardSignal("SIGTERM"));
+
     child.on("error", (err) => {
       process.stderr.write(`[oxidereel] Failed to launch binary: ${err.message}\n`);
       process.exit(1);
