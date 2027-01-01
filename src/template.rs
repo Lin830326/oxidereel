@@ -1,4 +1,5 @@
-use crate::timeline::{FilmSpec, LayerSpec, SceneSpec, TemplateSpec};
+use crate::animation::AnimatableF32;
+use crate::timeline::{BlendMode, FilmSpec, LayerSpec, SceneSpec, TemplateSpec};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -54,40 +55,55 @@ fn expand_scene_template(
     for (k, v) in &invoking.input_props {
         props.insert(k.clone(), v.clone());
     }
-    if !invoking.id.is_empty() && !props.contains_key("id") {
+    // Caller-specified `scene.id` overrides template default `tpl.params["id"]`,
+    // while explicit `invoking.input_props["id"]` still takes highest precedence.
+    if !invoking.id.is_empty() && !invoking.input_props.contains_key("id") {
         props.insert("id".to_string(), Value::String(invoking.id.clone()));
     }
 
     let mut result = Vec::new();
 
     if !tpl.scenes.is_empty() {
-        let single = tpl.scenes.len() == 1;
-        for raw_scene in &tpl.scenes {
+        let count = tpl.scenes.len();
+        let single = count == 1;
+        for (idx, raw_scene) in tpl.scenes.iter().enumerate() {
             let substituted = substitute_value(raw_scene, &props)?;
             let mut child: SceneSpec = serde_json::from_value(substituted).map_err(|e| {
                 format!("Failed to deserialize scene from template '{tpl_name}': {e}")
             })?;
 
-            if child.duration <= 0.0 {
-                if let Some(d) = tpl.duration {
-                    child.duration = d;
-                } else if invoking.duration > 0.0 {
+            // Consistent duration precedence: caller `invoking.duration` > child explicit > `tpl.duration`.
+            if single && invoking.duration > 0.0 {
+                child.duration = invoking.duration;
+            } else if child.duration <= 0.0 {
+                if invoking.duration > 0.0 {
                     child.duration = invoking.duration;
+                } else if let Some(d) = tpl.duration {
+                    child.duration = d;
                 }
             }
+
             if child.id.is_empty() && !invoking.id.is_empty() {
-                child.id = invoking.id.clone();
+                child.id = if single {
+                    invoking.id.clone()
+                } else {
+                    format!("{}_{}", invoking.id, idx)
+                };
             }
-            if single {
-                for (k, v) in &invoking.params {
-                    child.params.insert(k.clone(), *v);
-                }
+
+            // Merge caller scene-level parameters and attributes across expanded scenes.
+            for (k, v) in &invoking.params {
+                child.params.insert(k.clone(), *v);
+            }
+            if invoking.crt_strength.is_some() {
+                child.crt_strength = invoking.crt_strength;
+            }
+            if idx == 0 {
                 child.overlays.extend(invoking.overlays.iter().cloned());
-                child.layers.extend(invoking.layers.iter().cloned());
                 child.subtitles.extend(invoking.subtitles.iter().cloned());
-                if child.transition.is_none() {
-                    child.transition = invoking.transition.clone();
-                }
+            }
+            if idx + 1 == count && invoking.transition.is_some() {
+                child.transition = invoking.transition.clone();
             }
 
             if let Some(nested_tpl) = child.template.clone() {
@@ -116,12 +132,22 @@ fn expand_scene_template(
             })?;
             tpl_layers.push(layer);
         }
-        tpl_layers.extend(concrete.layers);
+        // Expand template-owned layers while `tpl_name` is on the cycle stack.
         concrete.layers = expand_layer_list(templates, tpl_layers, stack, depth + 1)?;
         result.push(concrete);
     }
 
+    // Pop `tpl_name` BEFORE expanding caller-owned extra layers so caller layers
+    // reusing `tpl_name` do not trigger false-positive cycle errors.
     stack.pop();
+
+    if !invoking.layers.is_empty() {
+        let caller_layers = expand_layer_list(templates, invoking.layers.clone(), stack, depth)?;
+        if let Some(first) = result.first_mut() {
+            first.layers.extend(caller_layers);
+        }
+    }
+
     Ok(result)
 }
 
@@ -141,6 +167,93 @@ fn expand_layer_list(
         }
     }
     Ok(out)
+}
+
+fn anim_is_default(val: &AnimatableF32, def: &AnimatableF32) -> bool {
+    match (val, def) {
+        (AnimatableF32::Scalar(a), AnimatableF32::Scalar(b)) => (a - b).abs() < 1e-6,
+        _ => false,
+    }
+}
+
+fn merge_invoking_layer_attrs(child: &mut LayerSpec, invoking: &LayerSpec, single: bool) {
+    let def = LayerSpec::default();
+
+    if single && child.id.is_none() && invoking.id.is_some() {
+        child.id = invoking.id.clone();
+    }
+    if child.parent.is_none() && invoking.parent.is_some() {
+        child.parent = invoking.parent.clone();
+    }
+    if invoking.z_index != 0 {
+        child.z_index += invoking.z_index;
+    }
+    if !invoking.visible {
+        child.visible = false;
+    }
+    if invoking.mask_only {
+        child.mask_only = true;
+    }
+    if invoking.start != 0.0 {
+        child.start += invoking.start;
+        if let Some(e) = child.end {
+            child.end = Some(e + invoking.start);
+        }
+    }
+    if let Some(inv_end) = invoking.end {
+        child.end = Some(match child.end {
+            Some(ce) => ce.min(inv_end),
+            None => inv_end,
+        });
+    }
+    if (invoking.fade - def.fade).abs() > 1e-6 {
+        child.fade = invoking.fade;
+    }
+    if !anim_is_default(&invoking.x, &def.x) {
+        child.x = invoking.x.clone();
+    }
+    if !anim_is_default(&invoking.y, &def.y) {
+        child.y = invoking.y.clone();
+    }
+    if !anim_is_default(&invoking.width, &def.width) {
+        child.width = invoking.width.clone();
+    }
+    if !anim_is_default(&invoking.height, &def.height) {
+        child.height = invoking.height.clone();
+    }
+    if (invoking.anchor[0] - def.anchor[0]).abs() > 1e-6
+        || (invoking.anchor[1] - def.anchor[1]).abs() > 1e-6
+    {
+        child.anchor = invoking.anchor;
+    }
+    if !anim_is_default(&invoking.rotation, &def.rotation) {
+        child.rotation = invoking.rotation.clone();
+    }
+    if !anim_is_default(&invoking.scale_x, &def.scale_x) {
+        child.scale_x = invoking.scale_x.clone();
+    }
+    if !anim_is_default(&invoking.scale_y, &def.scale_y) {
+        child.scale_y = invoking.scale_y.clone();
+    }
+    if !anim_is_default(&invoking.opacity, &def.opacity) {
+        child.opacity = invoking.opacity.clone();
+    }
+    if invoking.blend_mode != BlendMode::Normal {
+        child.blend_mode = invoking.blend_mode;
+    }
+    if invoking.mask_layer.is_some() {
+        child.mask_layer = invoking.mask_layer.clone();
+        child.mask_mode = invoking.mask_mode;
+    }
+    if invoking.border_radius > 0.0 {
+        child.border_radius = invoking.border_radius;
+    }
+    if invoking.chroma_key.is_some() {
+        child.chroma_key = invoking.chroma_key.clone();
+    }
+    if invoking.filters.is_some() {
+        child.filters = invoking.filters.clone();
+    }
 }
 
 fn expand_layer_template(
@@ -178,11 +291,12 @@ fn expand_layer_template(
         props.insert(k.clone(), v.clone());
     }
     if let Some(ref id) = invoking.id {
-        if !id.is_empty() && !props.contains_key("id") {
+        if !id.is_empty() && !invoking.input_props.contains_key("id") {
             props.insert("id".to_string(), Value::String(id.clone()));
         }
     }
 
+    let single = tpl.layers.len() == 1;
     let mut out = Vec::new();
     for raw_layer in &tpl.layers {
         let substituted = substitute_value(raw_layer, &props)?;
@@ -190,18 +304,7 @@ fn expand_layer_template(
             format!("Failed to deserialize layer from template '{tpl_name}': {e}")
         })?;
 
-        if child.parent.is_none() && invoking.parent.is_some() {
-            child.parent = invoking.parent.clone();
-        }
-        if invoking.z_index != 0 {
-            child.z_index += invoking.z_index;
-        }
-        if invoking.start != 0.0 {
-            child.start += invoking.start;
-            if let Some(e) = child.end {
-                child.end = Some(e + invoking.start);
-            }
-        }
+        merge_invoking_layer_attrs(&mut child, invoking, single);
 
         if let Some(nested_tpl) = child.template.clone() {
             let mut nested =
@@ -227,10 +330,15 @@ fn substitute_value(val: &Value, props: &HashMap<String, Value>) -> Result<Value
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "'$prop' must be a string property name".to_string())?;
                 if let Some(bound) = props.get(prop_name) {
-                    return Ok(bound.clone());
+                    if !bound.is_null() {
+                        return Ok(bound.clone());
+                    }
                 }
                 if let Some(default_val) = map.get("default") {
                     return substitute_value(default_val, props);
+                }
+                if props.get(prop_name).is_some_and(Value::is_null) {
+                    return Ok(Value::Null);
                 }
                 return Err(format!("Missing template property '{prop_name}'"));
             }
@@ -259,27 +367,220 @@ fn interpolate_string(input: &str, props: &HashMap<String, Value>) -> Result<Str
     }
 
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
+    let mut i = 0usize;
+    let bytes = input.as_bytes();
 
-    while let Some(open_idx) = rest.find("{{") {
-        out.push_str(&rest[..open_idx]);
-        let after_open = &rest[open_idx + 2..];
-        let close_idx = after_open
-            .find("}}")
-            .ok_or_else(|| format!("Unclosed template placeholder in '{input}'"))?;
-        let key = after_open[..close_idx].trim();
-        let val = props
-            .get(key)
-            .ok_or_else(|| format!("Unknown template placeholder '{{{{{key}}}}}'"))?;
-        match val {
-            Value::String(s) => out.push_str(s),
-            Value::Number(n) => out.push_str(&n.to_string()),
-            Value::Bool(b) => out.push_str(&b.to_string()),
-            Value::Null => {}
-            other => out.push_str(&other.to_string()),
+    while i < bytes.len() {
+        let rest = &input[i..];
+        // Escaped literal `\{{` -> emits literal `{{` without placeholder substitution.
+        if rest.starts_with(r"\{{") {
+            out.push_str("{{");
+            i += 3;
+            continue;
         }
-        rest = &after_open[close_idx + 2..];
+        // Triple-brace escape `{{{...}}}` -> emits literal `{{...}}`.
+        if let Some(after) = rest.strip_prefix("{{{") {
+            let close_idx = after
+                .find("}}}")
+                .ok_or_else(|| format!("Unclosed escaped template braces in '{input}'"))?;
+            out.push_str("{{");
+            out.push_str(&after[..close_idx]);
+            out.push_str("}}");
+            i += 3 + close_idx + 3;
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("{{") {
+            let close_idx = after
+                .find("}}")
+                .ok_or_else(|| format!("Unclosed template placeholder in '{input}'"))?;
+            let key = after[..close_idx].trim();
+            let val = props
+                .get(key)
+                .ok_or_else(|| format!("Unknown template placeholder '{{{{{key}}}}}'"))?;
+            match val {
+                Value::String(s) => out.push_str(s),
+                Value::Number(n) => out.push_str(&n.to_string()),
+                Value::Bool(b) => out.push_str(&b.to_string()),
+                Value::Null => {}
+                other => out.push_str(&other.to_string()),
+            }
+            i += 2 + close_idx + 2;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty slice");
+        out.push(ch);
+        i += ch.len_utf8();
     }
-    out.push_str(rest);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeline::{BlendMode, MaskMode};
+
+    fn load_from_str(raw: &str) -> Result<FilmSpec, String> {
+        let mut spec: FilmSpec =
+            serde_json::from_str(raw).map_err(|e| format!("Invalid film JSON: {e}"))?;
+        expand_templates(&mut spec)?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    #[test]
+    fn caller_duration_and_id_override_template_defaults() {
+        let spec = load_from_str(
+            r#"{
+                "title": "Precedence Test",
+                "templates": {
+                    "card": {
+                        "duration": 2.0,
+                        "params": { "id": "default_id", "title": "Default" },
+                        "scenes": [
+                            { "id": "{{id}}", "shader": "crystal_field", "overlays": [{ "text": "{{title}}" }] }
+                        ]
+                    }
+                },
+                "scenes": [
+                    { "id": "custom_hero", "duration": 5.5, "template": "card", "inputProps": { "title": "Hero" } }
+                ]
+            }"#,
+        )
+        .expect("template should expand");
+        assert_eq!(spec.scenes.len(), 1);
+        assert_eq!(spec.scenes[0].id, "custom_hero");
+        assert!((spec.scenes[0].duration - 5.5).abs() < 1e-5);
+        assert_eq!(spec.scenes[0].overlays[0].text, "Hero");
+    }
+
+    #[test]
+    fn multi_scene_template_assigns_unique_ids_and_merges_caller_attrs() {
+        let spec = load_from_str(
+            r#"{
+                "title": "Multi-Scene",
+                "templates": {
+                    "two_step": {
+                        "duration": 1.5,
+                        "scenes": [
+                            { "shader": "crystal_field" },
+                            { "shader": "prism_split" }
+                        ]
+                    }
+                },
+                "scenes": [
+                    {
+                        "id": "act1",
+                        "template": "two_step",
+                        "crt_strength": 0.4,
+                        "params": { "exposure": 1.5 },
+                        "transition": { "kind": "wipe", "duration": 0.4 },
+                        "overlays": [{ "text": "Intro" }]
+                    }
+                ]
+            }"#,
+        )
+        .expect("multi-scene should expand");
+        assert_eq!(spec.scenes.len(), 2);
+        assert_eq!(spec.scenes[0].id, "act1_0");
+        assert_eq!(spec.scenes[1].id, "act1_1");
+        assert_eq!(spec.scenes[0].crt_strength, Some(0.4));
+        assert_eq!(spec.scenes[1].crt_strength, Some(0.4));
+        assert_eq!(spec.scenes[0].params.get("exposure"), Some(&1.5));
+        assert_eq!(spec.scenes[1].params.get("exposure"), Some(&1.5));
+        assert_eq!(spec.scenes[0].overlays.len(), 1);
+        assert!(spec.scenes[0].transition.is_none());
+        assert!(spec.scenes[1].transition.is_some());
+    }
+
+    #[test]
+    fn layer_template_merges_all_caller_attributes_and_avoids_false_cycle() {
+        let spec = load_from_str(
+            r#"{
+                "title": "Layer Attr Merge & Non-Cycle",
+                "templates": {
+                    "badge": {
+                        "duration": 3.0,
+                        "layers": [
+                            { "type": "code_card", "code": "fn main() {}" }
+                        ]
+                    }
+                },
+                "scenes": [
+                    {
+                        "id": "s0",
+                        "template": "badge",
+                        "layers": [
+                            {
+                                "id": "extra_badge",
+                                "template": "badge",
+                                "start": 0.5,
+                                "end": 2.0,
+                                "visible": false,
+                                "x": 0.25,
+                                "opacity": 0.7,
+                                "blend_mode": "screen",
+                                "mask_layer": "m0",
+                                "mask_mode": "luma",
+                                "border_radius": 18.0,
+                                "filters": { "blur": 4.0 }
+                            },
+                            {
+                                "id": "m0",
+                                "mask_only": true,
+                                "type": "code_card",
+                                "code": "mask"
+                            }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .expect("caller-owned layer reusing template name must not trigger false cycle");
+        assert_eq!(spec.scenes[0].layers.len(), 3);
+        let extra = &spec.scenes[0].layers[1];
+        assert_eq!(extra.id.as_deref(), Some("extra_badge"));
+        assert!((extra.start - 0.5).abs() < 1e-5);
+        assert_eq!(extra.end, Some(2.0));
+        assert!(!extra.visible);
+        assert!((extra.x.evaluate(0.0, 0.0) - 0.25).abs() < 1e-5);
+        assert!((extra.opacity.evaluate(0.0, 0.0) - 0.7).abs() < 1e-5);
+        assert_eq!(extra.blend_mode, BlendMode::Screen);
+        assert_eq!(extra.mask_layer.as_deref(), Some("m0"));
+        assert_eq!(extra.mask_mode, MaskMode::Luma);
+        assert!((extra.border_radius - 18.0).abs() < 1e-5);
+        assert!((extra.filters.as_ref().unwrap().blur - 4.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn null_prop_uses_default_fallback_and_escapes_literal_braces() {
+        let spec = load_from_str(
+            r#"{
+                "title": "Null & Escape Test",
+                "templates": {
+                    "code_scene": {
+                        "params": { "dur": null, "name": "OxideReel" },
+                        "scenes": [
+                            {
+                                "id": "s_esc",
+                                "duration": { "$prop": "dur", "default": 4.0 },
+                                "shader": "crystal_field",
+                                "overlays": [
+                                    { "text": "format!(\"\\{{}}\", {{name}}) / {{{raw_tag}}}" }
+                                ]
+                            }
+                        ]
+                    }
+                },
+                "scenes": [
+                    { "template": "code_scene", "inputProps": { "dur": null } }
+                ]
+            }"#,
+        )
+        .expect("null fallback and escaped braces must succeed");
+        assert!((spec.scenes[0].duration - 4.0).abs() < 1e-5);
+        assert_eq!(
+            spec.scenes[0].overlays[0].text,
+            "format!(\"{{\"}}\", OxideReel) / {{raw_tag}}".replace("{{\"}}", "{{}}")
+        );
+    }
 }
