@@ -18,9 +18,11 @@
   <a href="#measured-benchmark">Measured benchmark</a> ·
   <a href="#deep-head-to-head">4-Way Ecosystem Benchmark</a> ·
   <a href="#why-oxidereel">Why OxideReel</a> ·
-  <a href="#v020-capabilities">v0.2.0 Capabilities</a> ·
+  <a href="#whats-new-in-v030">What's New in v0.3.0</a> ·
+  <a href="#v020-capabilities">Core Capabilities</a> ·
   <a href="#mcp-tools-reference">MCP Tools (8)</a> ·
   <a href="#contributing">Contributing</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="docs/DEEP_BENCHMARK_REPORT.md">Deep Benchmark Report</a>
 </p>
 
@@ -51,7 +53,7 @@ https://github.com/user-attachments/assets/528b13cc-0602-48d4-ba56-55a2d3a7d13b
 | **Remotion** | Headless Chromium + React | ANGLE / WebGL / swangle | Browser render overhead | Skills / Studio WebMCP |
 | **MoviePy / Pillow** | Python + NumPy + Pillow | CPU only | ~4-6 fps typical CPU | Script only |
 | **Bloodshot** | Blood `0.0.23` native binary | Experimental on Windows | Fast on Apple Silicon | CLI + external MCP |
-| **OxideReel v0.2.1** | **Single Rust binary + `wgpu` 24** | **Native Vulkan / DX12** | **126.8 fps procedural / 50.75 fps 4-shard 1080p plates (RTX 3060 Ti)** | **Built-in 8-tool MCP + HTTP/WS preview** |
+| **OxideReel v0.3.0** | **Single Rust binary + `wgpu` 24** | **Native Vulkan / DX12** | **126.8 fps procedural / 50.75 fps 4-shard 1080p plates (RTX 3060 Ti)** | **Built-in 8-tool MCP + HTTP/WS preview** |
 
 ---
 
@@ -106,7 +108,7 @@ Apples-to-apples test on the exact same **300-frame (10.0 s) 1080p 30 fps 99-par
 
 > **Full disclosure (roasting ourselves before Hacker News does):**
 > 1. **Why is single-process `10.39 s` only ~14% faster than MoviePy's `11.81 s` here?** Because this track feeds **1.78 GB of raw 1080p PNG plates from disk** into the same CPU `libx264` encoder — even Rust can't cheat physics on disk PNG decoding and shared H.264 encoding in a single lane. The real gap blows open once you aren't disk-bound (**`126.8 fps` procedural GPU**), use **4-shard parallel rendering (`5.91 s` / `50.75 fps` — 2.0x faster than MoviePy, 2.3x faster than Remotion)**, or let an AI agent iterate via MCP (**`44.42 ms`** vs. Remotion's **`4.4–10.5 s`** — a 100x–235x speedup).
-> 2. **Why did a Rust engine use `1.24 GB` RAM while Python PyAV sipped `269 MB`?** Fair catch — yes, we're side-eyeing our own memory footprint too. Currently `image_sequence` keeps a 128 MB decoded-frame LRU plus double staging buffers alive during full-timeline streaming (single-frame preview stays lean at **`55.7 MB`**). Next up for `v0.3`: zero-LRU sequential plate streaming (targeting `< 300 MB` RAM), GPU-side `model_matrix` instancing to push Native 3D past `60+ fps`, and optional hardware `h264_nvenc` / `hevc_videotoolbox` encoding.
+> 2. **Memory & 3D headroom (already improved in `v0.3.0`!):** In the original `v0.2.1` run above, `image_sequence` kept a large decoded-frame LRU cache (`1.24 GB` RAM; single-frame still stayed at `55.7 MB`). In **`v0.3.0`**, we shipped the streaming FFmpeg video decoder (`< 250 MB` engine footprint), GPU Stage B compositor, GPU-side `model_matrix` 3D instancing, glTF `baseColorTexture` + 4x MSAA + ACES HDR, and opt-in hardware encoders (`--encoder auto|h264_nvenc|hevc_videotoolbox|h264_vaapi`).
 
 ---
 
@@ -155,8 +157,9 @@ cargo build --release
 # 4. Generate a labeled visual contact sheet
 ./target/release/oxidereel contact-sheet examples/demo_film.json -o contact_sheet.png --cols 4 --rows 3 --thumb-width 480
 
-# 5. Stream full 1080p MP4 directly from GPU to FFmpeg (zero intermediate PNGs)
+# 5. Stream full 1080p MP4 directly from GPU to FFmpeg (zero intermediate PNGs; opt-in HW encoder)
 ./target/release/oxidereel render examples/demo_film.json -o demo_out.mp4
+./target/release/oxidereel render examples/demo_film.json -o demo_out_nvenc.mp4 --encoder auto
 
 # 6. Sharded multi-worker rendering and stream-copy merge
 ./target/release/oxidereel shard examples/demo_film.json --start-frame 0 --end-frame 180 -o shard_0.mp4
@@ -175,9 +178,20 @@ cargo build --release
 
 ---
 
+<a id="whats-new-in-v030"></a>
+
+## What's New in v0.3.0
+
+- **Textured 3D glTF 2.0 PBR, 4x MSAA & ACES HDR**: Loads embedded GLB, base64 `data:` URI, and external relative `baseColorTexture` PNG/JPEG maps onto GPU (`Rgba8UnormSrgb`), adds `AlphaMode` (`Opaque`/`Mask`/`Blend`) + `doubleSided` back-face normal flipping, 4x MSAA with depth-resolve compute pass (`OXIDEREEL_3D_MSAA=1` override), glTF 2.0 §3.7.2.1 flat normals, GPU `model_matrix` instancing, and ACES HDR tonemapping.
+- **GPU Stage B Compositor, Streaming Video & HW Encoders**: Moves Stage B layer compositing onto GPU (`stage_b.wgsl`) with O(1) box blur, streams video layers via sequential FFmpeg decoding (`< 250 MB` RAM), and adds opt-in `--encoder` (`auto`, `h264_nvenc`, `hevc_nvenc`, `h264_videotoolbox`, `hevc_videotoolbox`, `h264_vaapi`, `h264_qsv`, `h264_amf`) with BT.709 color tagging.
+- **Audio, Animation & Subtitle Hardening**: 4x oversampled True Peak lookahead limiter, topological sidechain ducking validation, `f64` exact `BeatGrid`, O(1) analytical damped harmonic `SpringSpec`, half-open `[start, end)` vertical subtitle stacking, ASS karaoke/CJK spacing fixes, and SVG/CodeCard edge-case hardening.
+- **Acyclic Modular Engine & Full Test Suite**: Refactored `src/engine.rs` into an acyclic `src/engine/{mod,stage_b,scene3d,overlay,encode}.rs` DAG (0 import cycles) with **113 passing unit & GPU integration tests** and `(size, mtime)` hot-reload cache invalidation. See [CHANGELOG.md](CHANGELOG.md) for the complete list.
+
+---
+
 <a id="v020-capabilities"></a>
 
-## v0.2.0 Capabilities
+## Core Capabilities (v0.2.0 – v0.3.0)
 
 ### P0 Core Robustness & Contract Fixes
 - **Unbounded overlay duration**: `TextOverlay::end` is `Option<f32>`, defaulting to the full scene duration via `effective_end(scene_duration)` instead of truncating at `999.0s`.
@@ -243,13 +257,11 @@ Contributions, bug reports, shader presets, and cross-platform benchmark runs ar
 | **Pull Requests** | [Submit a PR](https://github.com/Lin830326/oxidereel/pulls) | Bug fixes, optimizations, tests, docs, and new examples |
 | **Security Reports** | [SECURITY.md](SECURITY.md) | Reporting vulnerabilities privately (please do not open public issues) |
 
-### High-Impact `v0.3` Areas (Where Help Is Most Welcome)
+### High-Impact Community Areas (Open `good first issue` / `v0.4` Roadmap)
 
-- **Zero-LRU Sequential Plate Streaming**: Stream `image_sequence` frames directly to GPU without retaining a large decoded-frame LRU cache (targeting `< 300 MB` streaming RAM).
-- **GPU-Side 3D Instancing (`scene3d.wgsl`)**: Move per-assembly transforms into `model_matrix` uniform/storage buffers to push Native 3D throughput past `60+ fps`.
-- **glTF 2.0 UV `baseColorTexture` Sampling**: Add textured PBR albedo sampling alongside flat/vertex materials in `scene3d.wgsl`.
-- **Optional Hardware Encoders**: Add opt-in FFmpeg encoder flags (`h264_nvenc`, `hevc_videotoolbox`, `h264_vaapi`) while keeping `libx264` as the deterministic default.
-- **Shaders, Languages & Benchmarks**: New WGSL post-processing presets, `CodeCard` syntax highlighters, and reproducible macOS (Apple Silicon Metal) / Linux (Vulkan) benchmark runs.
+- **CLI & MCP Ergonomics**: `--version` / `--help` stdout flags ([#14](https://github.com/Lin830326/oxidereel/issues/14)), Frame 0 `start: 0.0` / `fade: 0.0` overlay visibility ([#15](https://github.com/Lin830326/oxidereel/issues/15)), and auto-creating parent output directories in MCP tools ([#16](https://github.com/Lin830326/oxidereel/issues/16)).
+- **Packaging & Cross-Platform CI**: MSRV `rust-version` + CI package-version sync ([#17](https://github.com/Lin830326/oxidereel/issues/17)), macOS runner + npm/PyPI wrapper tests ([#18](https://github.com/Lin830326/oxidereel/issues/18)).
+- **Shaders, Languages & Cross-Platform Benchmarks**: New WGSL post-processing presets, `CodeCard` syntax highlighters, and reproducible macOS (Apple Silicon Metal) / Linux (Vulkan) benchmark runs ([#19](https://github.com/Lin830326/oxidereel/issues/19)).
 
 ### Quick Contributor Workflow
 
@@ -269,6 +281,7 @@ cargo test -- --test-threads=1
 
 ## Documentation & Verification
 
+- [Changelog (v0.2.0 – v0.3.0)](CHANGELOG.md)
 - [Deep 4-Way Ecosystem Benchmark Report (Time, RAM/VRAM, Error Rate, VMAF & 400% Sharpness)](docs/DEEP_BENCHMARK_REPORT.md)
 - [Ecosystem Benchmark & v0.2.0 Architecture Report](docs/ECOSYSTEM_BENCHMARK_REPORT.md)
 - [Local Benchmark Run & Verified Measurements](docs/LOCAL_BENCHMARK_RUN.md)

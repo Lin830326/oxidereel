@@ -18,7 +18,7 @@ import zipfile
 from pathlib import Path
 from typing import Dict, Optional, Sequence, Tuple
 
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 REPO = "Lin830326/oxidereel"
 _SHA256_LINE_RE = re.compile(r"^([a-fA-F0-9]{64})\s+\*?(.+)$")
 
@@ -233,10 +233,14 @@ def render(
     film_path: str | os.PathLike[str],
     out_path: str | os.PathLike[str],
     overrides: Optional[Dict[str, float]] = None,
+    encoder: Optional[str] = None,
 ) -> Path:
     """Render a full declarative film.json timeline to MP4 via OxideReel."""
     out = Path(out_path)
-    run(["render", str(film_path), "-o", str(out), *_override_args(overrides)])
+    args = ["render", str(film_path), "-o", str(out), *_override_args(overrides)]
+    if encoder:
+        args.extend(["--encoder", encoder])
+    run(args)
     return out
 
 

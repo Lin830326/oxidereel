@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oxidereel"
-version = "0.2.1"
+version = "0.3.0"
 description = "Code-first headless Rust + wgpu GPU video & motion-graphics engine for AI agents. Zero-dependency Python CLI & API launcher for native prebuilt binaries."
 readme = "README.md"
 license = { text = "MIT" }

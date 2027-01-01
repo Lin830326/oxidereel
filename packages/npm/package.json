@@ -1,6 +1,6 @@
 {
   "name": "oxidereel",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Code-first headless Rust + wgpu GPU video & motion-graphics engine for AI agents. Native 1080p/4K rendering with built-in 8-tool MCP server and zero Chromium.",
   "license": "MIT",
   "author": "Lin830326",

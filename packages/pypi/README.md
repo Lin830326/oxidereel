@@ -26,7 +26,7 @@ oxidereel mcp
 import oxidereel
 
 oxidereel.frame("film.json", 45, "preview.png", overrides={"crt_strength": 0.15})
-oxidereel.render("film.json", "out.mp4")
+oxidereel.render("film.json", "out.mp4", encoder="auto")
 ```
 
 ## License
