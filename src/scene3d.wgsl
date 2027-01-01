@@ -13,7 +13,7 @@ struct Scene3DUniforms {
 
 struct PbrMaterialGpu {
     base_color: vec4<f32>,
-    params: vec4<f32>,   // x=metallic, y=roughness, z=unused, w=unused
+    params: vec4<f32>,   // x=metallic, y=roughness, z=alpha_mode (0=Opaque,1=Mask,2=Blend), w=alpha_cutoff
     emissive: vec4<f32>, // xyz=emissive, w=unused
 };
 
@@ -121,6 +121,8 @@ struct InstanceGpu {
 };
 
 @group(0) @binding(3) var<storage, read> mesh_instances: array<InstanceGpu>;
+@group(1) @binding(0) var base_color_tex: texture_2d<f32>;
+@group(1) @binding(1) var base_color_sampler: sampler;
 
 struct MeshVertIn {
     @location(0) position: vec3<f32>,
@@ -157,12 +159,21 @@ fn vs_mesh(vin: MeshVertIn, @builtin(instance_index) inst: u32) -> MeshVertOut {
 }
 
 @fragment
-fn fs_mesh(fin: MeshVertOut) -> @location(0) vec4<f32> {
+fn fs_mesh(fin: MeshVertOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
     let mat = mesh_materials[fin.mat_idx];
+    let tex_col = textureSample(base_color_tex, base_color_sampler, fin.uv);
+    let base_rgba = mat.base_color * tex_col;
+    let alpha_mode = i32(round(mat.params.z));
+    let alpha_cutoff = mat.params.w;
+    if (alpha_mode == 1 && base_rgba.a < alpha_cutoff) {
+        discard;
+    }
+
     let light_count = u32(mesh_scene.viewport.w);
-    let n = normalize(fin.world_normal);
+    let raw_n = normalize(fin.world_normal);
+    let n = select(-raw_n, raw_n, is_front);
     let v = normalize(mesh_scene.cam_pos.xyz - fin.world_pos);
-    let albedo = mat.base_color.rgb;
+    let albedo = base_rgba.rgb;
     let met = clamp(mat.params.x, 0.0, 1.0);
     let rough = clamp(mat.params.y, 0.04, 1.0);
     let f0 = mix(vec3<f32>(0.04), albedo, met);
@@ -182,7 +193,46 @@ fn fs_mesh(fin: MeshVertOut) -> @location(0) vec4<f32> {
             mesh_lights[i],
         );
     }
-    return vec4<f32>(lit, mat.base_color.a);
+    let out_alpha = select(base_rgba.a, 1.0, alpha_mode == 0);
+    return vec4<f32>(lit, out_alpha);
+}
+
+// ---------------------------------------------------------------------------
+// Depth Resolve Passes (4x MSAA or 1x -> linear f32 depth buffer for SDF pass)
+// ---------------------------------------------------------------------------
+
+@group(0) @binding(0) var<uniform> dr_scene: Scene3DUniforms;
+@group(0) @binding(1) var dr_depth_1x: texture_depth_2d;
+@group(0) @binding(2) var<storage, read_write> dr_depth_out: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_resolve_depth_1x(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(dr_scene.viewport.x);
+    let h = u32(dr_scene.viewport.y);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    dr_depth_out[gid.y * w + gid.x] = textureLoad(dr_depth_1x, coord, 0);
+}
+
+@group(0) @binding(0) var<uniform> dr4_scene: Scene3DUniforms;
+@group(0) @binding(1) var dr_depth_msaa4: texture_depth_multisampled_2d;
+@group(0) @binding(2) var<storage, read_write> dr4_depth_out: array<f32>;
+
+@compute @workgroup_size(16, 16, 1)
+fn cs_resolve_depth_msaa4(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(dr4_scene.viewport.x);
+    let h = u32(dr4_scene.viewport.y);
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let coord = vec2<i32>(i32(gid.x), i32(gid.y));
+    let d0 = textureLoad(dr_depth_msaa4, coord, 0);
+    let d1 = textureLoad(dr_depth_msaa4, coord, 1);
+    let d2 = textureLoad(dr_depth_msaa4, coord, 2);
+    let d3 = textureLoad(dr_depth_msaa4, coord, 3);
+    dr4_depth_out[gid.y * w + gid.x] = min(min(d0, d1), min(d2, d3));
 }
 
 // ---------------------------------------------------------------------------
@@ -191,10 +241,20 @@ fn fs_mesh(fin: MeshVertOut) -> @location(0) vec4<f32> {
 
 @group(0) @binding(0) var<uniform> sdf_scene: Scene3DUniforms;
 @group(0) @binding(1) var mesh_color_tex: texture_2d<f32>;
-@group(0) @binding(2) var mesh_depth_tex: texture_depth_2d;
+@group(0) @binding(2) var<storage, read> mesh_depth_buf: array<f32>;
 @group(0) @binding(3) var<storage, read> sdf_nodes: array<SdfNodeGpu>;
 @group(0) @binding(4) var<storage, read> sdf_lights: array<LightGpu>;
 @group(0) @binding(5) var<storage, read_write> out_rgba: array<u32>;
+
+fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
+    let c = max(x, vec3<f32>(0.0));
+    let a = 2.51;
+    let b = 0.03;
+    let c_k = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    return clamp((c * (a * c + b)) / (c * (c_k * c + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+}
 
 fn sd_box(p: vec3<f32>, b: vec3<f32>) -> f32 {
     let q = abs(p) - b;
@@ -312,7 +372,7 @@ fn cs_sdf_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let coord = vec2<i32>(i32(gid.x), i32(gid.y));
     let mesh_col = textureLoad(mesh_color_tex, coord, 0);
-    let ndc_depth = textureLoad(mesh_depth_tex, coord, 0);
+    let ndc_depth = mesh_depth_buf[gid.y * w + gid.x];
 
     let uv = (vec2<f32>(f32(gid.x), f32(gid.y)) + 0.5) / vec2<f32>(f32(w), f32(h));
     let ndc_xy = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
@@ -323,7 +383,7 @@ fn cs_sdf_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ro = sdf_scene.cam_pos.xyz;
     let rd = normalize(far_p - near_p);
 
-    var max_t = 100.0;
+    var max_t = 250.0;
     let has_mesh_hit = ndc_depth < 0.99995;
     if (has_mesh_hit) {
         let hit_h = sdf_scene.inv_view_proj * vec4<f32>(ndc_xy, ndc_depth, 1.0);
@@ -352,7 +412,7 @@ fn cs_sdf_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
         var t = 0.05;
         var hit = false;
         var hit_res = SdfHit(1e5, vec3<f32>(0.0), 0.0, 0.45, vec3<f32>(0.0));
-        for (var step = 0; step < 72; step = step + 1) {
+        for (var step = 0; step < 96; step = step + 1) {
             if (t >= max_t) {
                 break;
             }
@@ -394,8 +454,9 @@ fn cs_sdf_merge(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Encode linear color into sRGB straight RGBA8 for Stage B linear-upload consistency
-    let srgb = pow(clamp(final_lin.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1.0 / 2.2));
+    // ACES Filmic HDR tonemapping + sRGB gamma encoding for Stage B straight RGBA8 output
+    let mapped = aces_tonemap(final_lin.rgb);
+    let srgb = pow(mapped, vec3<f32>(1.0 / 2.2));
     let r = u32(round(srgb.r * 255.0));
     let g = u32(round(srgb.g * 255.0));
     let b = u32(round(srgb.b * 255.0));

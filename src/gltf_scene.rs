@@ -1,11 +1,12 @@
 //! Pure-Rust glTF 2.0 / GLB loader, procedural 3D primitives, and PBR/SDF scene math.
 
-use crate::timeline::{CameraSpec, PbrMaterialSpec, PrimitiveKind};
+use crate::media::{self, RgbaBuffer};
+use crate::timeline::{AlphaMode, CameraSpec, PbrMaterialSpec, PrimitiveKind};
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Column-major 4x4 matrix matching WGSL `mat4x4<f32>`.
 pub type Mat4 = [[f32; 4]; 4];
@@ -21,12 +22,13 @@ pub struct Vertex3D {
 
 const _: () = assert!(std::mem::size_of::<Vertex3D>() == 32);
 
-/// Indexed 3D triangle mesh paired with a PBR material specification.
+/// Indexed 3D triangle mesh paired with a PBR material specification and optional baseColorTexture.
 #[derive(Debug, Clone)]
 pub struct MeshData {
     pub vertices: Vec<Vertex3D>,
     pub indices: Vec<u32>,
     pub material: PbrMaterialSpec,
+    pub base_color_texture: Option<Arc<RgbaBuffer>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +377,7 @@ pub fn make_box(material: PbrMaterialSpec) -> MeshData {
         vertices,
         indices,
         material,
+        base_color_texture: None,
     }
 }
 
@@ -406,6 +409,7 @@ pub fn make_plane(material: PbrMaterialSpec) -> MeshData {
         vertices,
         indices,
         material,
+        base_color_texture: None,
     }
 }
 
@@ -453,6 +457,7 @@ pub fn make_sphere(slices: u32, stacks: u32, material: PbrMaterialSpec) -> MeshD
         vertices,
         indices,
         material,
+        base_color_texture: None,
     }
 }
 
@@ -535,6 +540,7 @@ pub fn make_cylinder(segments: u32, material: PbrMaterialSpec) -> MeshData {
         vertices,
         indices,
         material,
+        base_color_texture: None,
     }
 }
 
@@ -592,6 +598,7 @@ pub fn make_torus(
         vertices,
         indices,
         material,
+        base_color_texture: None,
     }
 }
 
@@ -732,6 +739,16 @@ fn parse_gltf_json(
     let root: serde_json::Value =
         serde_json::from_str(json_str).map_err(|e| format!("Invalid glTF JSON: {}", e))?;
 
+    if let Some(req_exts) = root.get("extensionsRequired").and_then(|v| v.as_array()) {
+        let unsupported: Vec<&str> = req_exts.iter().filter_map(|v| v.as_str()).collect();
+        if !unsupported.is_empty() {
+            return Err(format!(
+                "Unsupported glTF extensionsRequired: [{}]. Re-export as standard uncompressed glTF 2.0 / GLB (without Draco/KTX2/meshopt compression).",
+                unsupported.join(", ")
+            ));
+        }
+    }
+
     let buffers = load_gltf_buffers(&root, glb_bin, base_dir)?;
     let buffer_views = root
         .get("bufferViews")
@@ -745,6 +762,16 @@ fn parse_gltf_json(
         .unwrap_or(&[]);
     let materials = root
         .get("materials")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let textures = root
+        .get("textures")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let images = root
+        .get("images")
         .and_then(|v| v.as_array())
         .map(Vec::as_slice)
         .unwrap_or(&[]);
@@ -763,6 +790,7 @@ fn parse_gltf_json(
         return Err("glTF asset contains no meshes".into());
     }
 
+    let mut image_cache: HashMap<usize, Arc<RgbaBuffer>> = HashMap::new();
     let mut out = Vec::new();
 
     if !nodes.is_empty() {
@@ -775,9 +803,13 @@ fn parse_gltf_json(
                 nodes,
                 meshes,
                 materials,
+                textures,
+                images,
                 accessors,
                 buffer_views,
                 &buffers,
+                base_dir,
+                &mut image_cache,
                 &mut visited,
                 &mut out,
             )?;
@@ -788,9 +820,13 @@ fn parse_gltf_json(
                 mesh_val,
                 &mat4_identity(),
                 materials,
+                textures,
+                images,
                 accessors,
                 buffer_views,
                 &buffers,
+                base_dir,
+                &mut image_cache,
                 &mut out,
             )?;
         }
@@ -841,9 +877,13 @@ fn traverse_gltf_node(
     nodes: &[serde_json::Value],
     meshes: &[serde_json::Value],
     materials: &[serde_json::Value],
+    textures: &[serde_json::Value],
+    images: &[serde_json::Value],
     accessors: &[serde_json::Value],
     buffer_views: &[serde_json::Value],
     buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+    image_cache: &mut HashMap<usize, Arc<RgbaBuffer>>,
     visited: &mut [bool],
     out: &mut Vec<MeshData>,
 ) -> Result<(), String> {
@@ -866,9 +906,13 @@ fn traverse_gltf_node(
             mesh_val,
             &world_mat,
             materials,
+            textures,
+            images,
             accessors,
             buffer_views,
             buffers,
+            base_dir,
+            image_cache,
             out,
         )?;
     }
@@ -882,9 +926,13 @@ fn traverse_gltf_node(
                     nodes,
                     meshes,
                     materials,
+                    textures,
+                    images,
                     accessors,
                     buffer_views,
                     buffers,
+                    base_dir,
+                    image_cache,
                     visited,
                     out,
                 )?;
@@ -921,9 +969,13 @@ fn extract_gltf_mesh(
     mesh_val: &serde_json::Value,
     world_mat: &Mat4,
     materials: &[serde_json::Value],
+    textures: &[serde_json::Value],
+    images: &[serde_json::Value],
     accessors: &[serde_json::Value],
     buffer_views: &[serde_json::Value],
     buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+    image_cache: &mut HashMap<usize, Arc<RgbaBuffer>>,
     out: &mut Vec<MeshData>,
 ) -> Result<(), String> {
     let primitives = mesh_val
@@ -982,31 +1034,48 @@ fn extract_gltf_mesh(
             }
         }
 
-        let resolved_normals = match normals {
-            Some(n) if n.len() == positions.len() => n,
-            _ => compute_smooth_normals(&positions, &indices),
+        let (vertices, final_indices) = match normals {
+            Some(n) if n.len() == positions.len() => {
+                let mut verts = Vec::with_capacity(positions.len());
+                for i in 0..positions.len() {
+                    verts.push(Vertex3D {
+                        position: positions[i],
+                        normal: n[i],
+                        uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                    });
+                }
+                (verts, indices)
+            }
+            // Per glTF 2.0 section 3.7.2.1, omitted NORMAL requires flat per-triangle normals.
+            _ => expand_flat_normals(&positions, &uvs, &indices),
         };
 
-        let mut vertices = Vec::with_capacity(positions.len());
-        for i in 0..positions.len() {
-            vertices.push(Vertex3D {
-                position: positions[i],
-                normal: resolved_normals[i],
-                uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
-            });
-        }
-
-        let material = prim
+        let mat_val = prim
             .get("material")
             .and_then(|v| v.as_u64())
-            .and_then(|idx| materials.get(idx as usize))
-            .map(parse_gltf_material)
-            .unwrap_or_default();
+            .and_then(|idx| materials.get(idx as usize));
+
+        let (material, base_color_texture) = if let Some(mv) = mat_val {
+            let mat = parse_gltf_material(mv);
+            let tex_opt = resolve_base_color_texture(
+                mv,
+                textures,
+                images,
+                buffer_views,
+                buffers,
+                base_dir,
+                image_cache,
+            )?;
+            (mat, tex_opt)
+        } else {
+            (PbrMaterialSpec::default(), None)
+        };
 
         let mut mesh = MeshData {
             vertices,
-            indices,
+            indices: final_indices,
             material,
+            base_color_texture,
         };
         apply_transform_to_mesh(&mut mesh, world_mat);
         out.push(mesh);
@@ -1015,25 +1084,197 @@ fn extract_gltf_mesh(
     Ok(())
 }
 
-fn compute_smooth_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
-    let mut acc = vec![[0.0f32; 3]; positions.len()];
+/// Generate glTF 2.0 spec-compliant flat normals by unsharing vertices per triangle face.
+fn expand_flat_normals(
+    positions: &[[f32; 3]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
+) -> (Vec<Vertex3D>, Vec<u32>) {
+    let tri_count = indices.len() / 3;
+    let mut vertices = Vec::with_capacity(tri_count * 3);
+    let mut out_indices = Vec::with_capacity(tri_count * 3);
     for &[i0, i1, i2] in indices.as_chunks::<3>().0 {
-        let i0 = i0 as usize;
-        let i1 = i1 as usize;
-        let i2 = i2 as usize;
-        let p0 = positions[i0];
-        let p1 = positions[i1];
-        let p2 = positions[i2];
+        let p0 = positions[i0 as usize];
+        let p1 = positions[i1 as usize];
+        let p2 = positions[i2 as usize];
         let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
         let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-        let fnrm = cross3(e1, e2);
-        for &idx in &[i0, i1, i2] {
-            acc[idx][0] += fnrm[0];
-            acc[idx][1] += fnrm[1];
-            acc[idx][2] += fnrm[2];
+        let fnrm = normalize3(cross3(e1, e2));
+        let base = vertices.len() as u32;
+        for &idx in &[i0 as usize, i1 as usize, i2 as usize] {
+            vertices.push(Vertex3D {
+                position: positions[idx],
+                normal: fnrm,
+                uv: uvs.get(idx).copied().unwrap_or([0.0, 0.0]),
+            });
         }
+        out_indices.extend_from_slice(&[base, base + 1, base + 2]);
     }
-    acc.into_iter().map(normalize3).collect()
+    (vertices, out_indices)
+}
+
+fn decode_image_bytes(raw: &[u8], mime_hint: Option<&str>) -> Result<RgbaBuffer, String> {
+    let is_png = raw.starts_with(b"\x89PNG\r\n\x1a\n")
+        || mime_hint.is_some_and(|m| m.eq_ignore_ascii_case("image/png"));
+    if is_png {
+        let mut decoder = png::Decoder::new(std::io::Cursor::new(raw));
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let mut reader = decoder
+            .read_info()
+            .map_err(|e| format!("Failed to decode embedded glTF PNG: {e}"))?;
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader
+            .next_frame(&mut buf)
+            .map_err(|e| format!("Failed to read embedded glTF PNG frame: {e}"))?;
+        let bytes = &buf[..info.buffer_size()];
+        let rgba = match info.color_type {
+            png::ColorType::Rgba => bytes.to_vec(),
+            png::ColorType::Rgb => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for px in bytes.as_chunks::<3>().0 {
+                    out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+                }
+                out
+            }
+            png::ColorType::Grayscale => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for &g in bytes {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            png::ColorType::GrayscaleAlpha => {
+                let mut out = Vec::with_capacity((info.width * info.height * 4) as usize);
+                for px in bytes.as_chunks::<2>().0 {
+                    out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+                }
+                out
+            }
+            other => {
+                return Err(format!("Unsupported glTF PNG color type: {:?}", other));
+            }
+        };
+        return RgbaBuffer::from_raw(info.width, info.height, rgba);
+    }
+
+    let ext = if raw.starts_with(&[0xFF, 0xD8, 0xFF])
+        || mime_hint.is_some_and(|m| m.eq_ignore_ascii_case("image/jpeg"))
+    {
+        "jpg"
+    } else {
+        "img"
+    };
+    let tmp_path = std::env::temp_dir().join(format!(
+        "oxidereel_gltf_tex_{}_{}.{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        ext
+    ));
+    let _guard = crate::audio::TempFileGuard::from_path(tmp_path.clone());
+    fs::write(&tmp_path, raw)
+        .map_err(|e| format!("Failed writing temp glTF texture '{}': {e}", tmp_path.display()))?;
+    media::decode_static_image(&tmp_path)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_base_color_texture(
+    mat_val: &serde_json::Value,
+    textures: &[serde_json::Value],
+    images: &[serde_json::Value],
+    buffer_views: &[serde_json::Value],
+    buffers: &[Vec<u8>],
+    base_dir: Option<&Path>,
+    image_cache: &mut HashMap<usize, Arc<RgbaBuffer>>,
+) -> Result<Option<Arc<RgbaBuffer>>, String> {
+    let Some(tex_idx) = mat_val
+        .get("pbrMetallicRoughness")
+        .and_then(|p| p.get("baseColorTexture"))
+        .and_then(|t| t.get("index"))
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+    else {
+        return Ok(None);
+    };
+    let Some(tex_val) = textures.get(tex_idx) else {
+        return Err(format!("Invalid glTF texture index {tex_idx}"));
+    };
+    let Some(img_idx) = tex_val
+        .get("source")
+        .and_then(|v| v.as_u64())
+        .map(|v| v as usize)
+    else {
+        return Ok(None);
+    };
+    if let Some(cached) = image_cache.get(&img_idx) {
+        return Ok(Some(Arc::clone(cached)));
+    }
+    let img_val = images
+        .get(img_idx)
+        .ok_or_else(|| format!("Invalid glTF image index {img_idx}"))?;
+    let mime = img_val.get("mimeType").and_then(|v| v.as_str());
+
+    let decoded = if let Some(bv_idx) = img_val.get("bufferView").and_then(|v| v.as_u64()) {
+        let bv = buffer_views
+            .get(bv_idx as usize)
+            .ok_or_else(|| format!("Invalid glTF image bufferView index {bv_idx}"))?;
+        let buf_idx = bv
+            .get("buffer")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("glTF image bufferView {bv_idx} missing buffer"))?
+            as usize;
+        let buf = buffers
+            .get(buf_idx)
+            .ok_or_else(|| format!("Invalid glTF buffer index {buf_idx}"))?;
+        let off = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let len = bv
+            .get("byteLength")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| format!("glTF image bufferView {bv_idx} missing byteLength"))?
+            as usize;
+        let end = off
+            .checked_add(len)
+            .ok_or_else(|| "glTF image bufferView overflow".to_string())?;
+        if end > buf.len() {
+            return Err("glTF image bufferView extends past buffer length".into());
+        }
+        decode_image_bytes(&buf[off..end], mime)?
+    } else if let Some(uri) = img_val.get("uri").and_then(|v| v.as_str()) {
+        if uri.starts_with("data:") {
+            let (header, payload) = uri
+                .split_once(',')
+                .ok_or_else(|| "Malformed data URI in glTF image".to_string())?;
+            if !header.to_ascii_lowercase().contains(";base64") {
+                return Err("Only base64 glTF image data URIs are supported".into());
+            }
+            let raw = decode_base64(payload)?;
+            decode_image_bytes(&raw, mime)?
+        } else {
+            let rel_path = Path::new(uri);
+            if rel_path.is_absolute()
+                || rel_path.components().any(|c| {
+                    matches!(
+                        c,
+                        Component::ParentDir | Component::RootDir | Component::Prefix(_)
+                    )
+                })
+            {
+                return Err(format!("Unsafe external glTF image path rejected: '{uri}'"));
+            }
+            let parent = base_dir.ok_or_else(|| {
+                format!("Cannot resolve external glTF image '{uri}' without base directory")
+            })?;
+            media::decode_static_image(&parent.join(rel_path))?
+        }
+    } else {
+        return Ok(None);
+    };
+
+    let arc = Arc::new(decoded);
+    image_cache.insert(img_idx, Arc::clone(&arc));
+    Ok(Some(arc))
 }
 
 fn parse_gltf_material(mat_val: &serde_json::Value) -> PbrMaterialSpec {
@@ -1053,12 +1294,36 @@ fn parse_gltf_material(mat_val: &serde_json::Value) -> PbrMaterialSpec {
         .map(|v| v as f32)
         .unwrap_or(1.0);
     let emissive = parse_f32_3(mat_val.get("emissiveFactor"), [0.0, 0.0, 0.0]);
+    let alpha_mode = match mat_val
+        .get("alphaMode")
+        .and_then(|v| v.as_str())
+        .unwrap_or("OPAQUE")
+        .to_ascii_uppercase()
+        .as_str()
+    {
+        "MASK" => AlphaMode::Mask,
+        "BLEND" => AlphaMode::Blend,
+        _ => AlphaMode::Opaque,
+    };
+    let alpha_cutoff = mat_val
+        .get("alphaCutoff")
+        .and_then(|v| v.as_f64())
+        .map(|v| v as f32)
+        .unwrap_or(0.5)
+        .clamp(0.0, 1.0);
+    let double_sided = mat_val
+        .get("doubleSided")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     PbrMaterialSpec {
         base_color,
         metallic: metallic.clamp(0.0, 1.0),
         roughness: roughness.clamp(0.04, 1.0),
         emissive,
+        alpha_mode,
+        alpha_cutoff,
+        double_sided,
     }
 }
 
@@ -1137,6 +1402,11 @@ fn accessor_slice<'a>(
     let acc = accessors
         .get(acc_idx)
         .ok_or_else(|| format!("Invalid glTF accessor index {}", acc_idx))?;
+    if acc.get("sparse").is_some() {
+        return Err(format!(
+            "glTF sparse accessors are not supported (accessor {acc_idx}). Re-export with dense accessors."
+        ));
+    }
     let bv_idx = acc
         .get("bufferView")
         .and_then(|v| v.as_u64())
@@ -1661,5 +1931,193 @@ mod tests {
         let sn = transform_normal(&snmat, normalize3([1.0, 1.0, 0.0]));
         let expected = normalize3([0.5, 1.0, 0.0]);
         assert!((sn[0] - expected[0]).abs() < 1e-4 && (sn[1] - expected[1]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn rejects_unsupported_extensions_required_and_sparse_accessors() {
+        let ext_json = r#"{
+            "asset": {"version": "2.0"},
+            "extensionsRequired": ["KHR_draco_mesh_compression"],
+            "meshes": []
+        }"#;
+        let err = parse_gltf_json(ext_json, None, None).unwrap_err();
+        assert!(
+            err.contains("KHR_draco_mesh_compression"),
+            "expected extensionsRequired error, got: {err}"
+        );
+
+        let raw = [0u8; 36];
+        let b64 = encode_base64(&raw);
+        let sparse_json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"uri": "data:application/octet-stream;base64,{}", "byteLength": 36}}],
+                "bufferViews": [{{"buffer": 0, "byteOffset": 0, "byteLength": 36}}],
+                "accessors": [{{
+                    "bufferView": 0,
+                    "componentType": 5126,
+                    "count": 3,
+                    "type": "VEC3",
+                    "sparse": {{"count": 1}}
+                }}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}}}]}}]
+            }}"#,
+            b64
+        );
+        let err = parse_gltf_json(&sparse_json, None, None).unwrap_err();
+        assert!(
+            err.contains("sparse"),
+            "expected sparse accessor rejection, got: {err}"
+        );
+    }
+
+    #[test]
+    fn generates_flat_per_face_normals_when_normal_attribute_omitted() {
+        // Two perpendicular triangles sharing edge (0,0,0)-(0,1,0):
+        // Tri 0 on XY plane -> normal (0, 0, +1)
+        // Tri 1 on YZ plane -> normal (+1, 0, 0)
+        let positions: [f32; 12] = [
+            0.0, 0.0, 0.0, // v0
+            1.0, 0.0, 0.0, // v1
+            0.0, 1.0, 0.0, // v2
+            0.0, 0.0, -1.0, // v3
+        ];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let mut raw = Vec::new();
+        for f in positions {
+            raw.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = raw.len();
+        for i in indices {
+            raw.extend_from_slice(&i.to_le_bytes());
+        }
+        let b64 = encode_base64(&raw);
+        let json = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"uri": "data:application/octet-stream;base64,{}", "byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": {}}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": 12}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+                ],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0}}, "indices": 1}}]}}]
+            }}"#,
+            b64,
+            raw.len(),
+            idx_off,
+            idx_off
+        );
+        let meshes = parse_gltf_json(&json, None, None).expect("flat normal mesh");
+        assert_eq!(meshes.len(), 1);
+        let m = &meshes[0];
+        // Shared vertices must be expanded per triangle so face normals remain flat.
+        assert_eq!(m.vertices.len(), 6);
+        // Tri 0 on XY plane: (v1-v0)x(v2-v0) = (1,0,0)x(0,1,0) = (0, 0, +1)
+        // Tri 1 on YZ plane: (v2-v0)x(v3-v0) = (0,1,0)x(0,0,-1) = (-1, 0, 0)
+        for v in &m.vertices[0..3] {
+            assert!(
+                (v.normal[2] - 1.0).abs() < 1e-4 && v.normal[0].abs() < 1e-4,
+                "tri 0 normal must be +Z, got {:?}",
+                v.normal
+            );
+        }
+        for v in &m.vertices[3..6] {
+            assert!(
+                (v.normal[0] + 1.0).abs() < 1e-4 && v.normal[2].abs() < 1e-4,
+                "tri 1 normal must be -X, got {:?}",
+                v.normal
+            );
+        }
+    }
+
+    #[test]
+    fn loads_embedded_glb_base_color_texture_and_alpha_mode() {
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 2, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[250, 10, 20, 255, 15, 30, 240, 128])
+                .unwrap();
+        }
+        let positions: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        let uvs: [f32; 6] = [0.0, 0.0, 1.0, 0.0, 0.0, 1.0];
+
+        let mut bin = Vec::new();
+        for f in positions {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv_off = bin.len();
+        for f in uvs {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&png_bytes);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json_str = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 36}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": 24}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC2"}}
+                ],
+                "images": [{{"bufferView": 2, "mimeType": "image/png"}}],
+                "textures": [{{"source": 0}}],
+                "materials": [{{
+                    "pbrMetallicRoughness": {{
+                        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                        "baseColorTexture": {{"index": 0}}
+                    }},
+                    "alphaMode": "MASK",
+                    "alphaCutoff": 0.4,
+                    "doubleSided": true
+                }}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "material": 0}}]}}]
+            }}"#,
+            bin.len(),
+            uv_off,
+            img_off,
+            png_bytes.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&0x46546C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let meshes = load_glb_bytes(&glb, None).expect("embedded PNG GLB");
+        assert_eq!(meshes.len(), 1);
+        let m = &meshes[0];
+        assert_eq!(m.material.alpha_mode, crate::timeline::AlphaMode::Mask);
+        assert!((m.material.alpha_cutoff - 0.4).abs() < 1e-4);
+        assert!(m.material.double_sided);
+        let tex = m.base_color_texture.as_ref().expect("base_color_texture");
+        assert_eq!((tex.width, tex.height), (2, 1));
+        assert_eq!(&tex.data[0..4], &[250, 10, 20, 255]);
+        assert_eq!(&tex.data[4..8], &[15, 30, 240, 128]);
     }
 }

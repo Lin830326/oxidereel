@@ -720,6 +720,17 @@ pub enum PrimitiveKind {
     Torus,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AlphaMode {
+    #[default]
+    #[serde(alias = "OPAQUE", alias = "opaque")]
+    Opaque,
+    #[serde(alias = "MASK", alias = "mask")]
+    Mask,
+    #[serde(alias = "BLEND", alias = "blend")]
+    Blend,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PbrMaterialSpec {
     #[serde(default = "default_base_color")]
@@ -730,6 +741,12 @@ pub struct PbrMaterialSpec {
     pub roughness: f32,
     #[serde(default)]
     pub emissive: [f32; 3],
+    #[serde(default)]
+    pub alpha_mode: AlphaMode,
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+    #[serde(default)]
+    pub double_sided: bool,
 }
 
 fn default_base_color() -> [f32; 4] {
@@ -737,6 +754,9 @@ fn default_base_color() -> [f32; 4] {
 }
 fn default_roughness() -> f32 {
     0.45
+}
+fn default_alpha_cutoff() -> f32 {
+    0.5
 }
 
 impl Default for PbrMaterialSpec {
@@ -746,6 +766,9 @@ impl Default for PbrMaterialSpec {
             metallic: 0.0,
             roughness: default_roughness(),
             emissive: [0.0, 0.0, 0.0],
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: default_alpha_cutoff(),
+            double_sided: false,
         }
     }
 }

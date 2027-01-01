@@ -361,7 +361,7 @@ impl GpuEngine {
             cache: None,
         });
 
-        let scene3d_gpu = scene3d::create_scene3d_pipelines(&device);
+        let scene3d_gpu = scene3d::create_scene3d_pipelines(&adapter, &device, &queue);
         let stage_b_gpu = stage_b::create_stage_b_pipeline(&device, byte_len);
 
         let overlay = OverlayState::new(byte_len)?;
@@ -1466,6 +1466,7 @@ mod tests {
                 metallic: 0.3,
                 roughness: 0.35,
                 emissive: [0.0; 3],
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -1823,6 +1824,270 @@ mod tests {
             .filter(|&i| frame_a[i].abs_diff(frame_b[i]) > 20)
             .count();
         assert!(sub_diff > 20, "reused GpuEngine must reload modified SRT file");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scene3d_renders_gltf_base_color_texture_alpha_mask_and_aces_hdr() {
+        let mut eng = match GpuEngine::new_with_options(160, 90, false) {
+            Ok(e) => e,
+            Err(e)
+                if std::env::var("OXIDEREEL_ALLOW_NO_GPU").is_ok()
+                    && e == "No suitable GPU adapter found" =>
+            {
+                return
+            }
+            Err(e) => panic!("GPU init failed: {e}"),
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "oxidereel_scene3d_tex_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let glb_path = tmp.join("quad_tex.glb");
+
+        // Build a 4x4 PNG texture:
+        // Left half (u < 0.5): opaque red [245, 25, 25, 255]
+        // Top-right (u >= 0.5, v < 0.5): transparent [0, 0, 0, 0] (discarded by alphaMode=MASK)
+        // Bottom-right (u >= 0.5, v >= 0.5): opaque blue [25, 45, 245, 255]
+        let mut png_bytes = Vec::new();
+        {
+            let mut pixels = vec![0u8; 4 * 4 * 4];
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let i = (y * 4 + x) * 4;
+                    let px = if x < 2 {
+                        [245, 25, 25, 255]
+                    } else if y < 2 {
+                        [0, 0, 0, 0]
+                    } else {
+                        [25, 45, 245, 255]
+                    };
+                    pixels[i..i + 4].copy_from_slice(&px);
+                }
+            }
+            let mut enc = png::Encoder::new(&mut png_bytes, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+        }
+
+        // Front-facing quad on Z=0 covering [-1.2, 1.2] in X and Y.
+        // v=0 at top (+Y), v=1 at bottom (-Y) matching glTF top-left texture origin.
+        let positions: [f32; 12] = [
+            -1.2, -1.2, 0.0, // BL (u=0, v=1)
+            1.2, -1.2, 0.0, // BR (u=1, v=1)
+            1.2, 1.2, 0.0, // TR (u=1, v=0)
+            -1.2, 1.2, 0.0, // TL (u=0, v=0)
+        ];
+        let uvs: [f32; 8] = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let mut bin = Vec::new();
+        for f in positions {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let uv_off = bin.len();
+        for f in uvs {
+            bin.extend_from_slice(&f.to_le_bytes());
+        }
+        let idx_off = bin.len();
+        for idx in indices {
+            bin.extend_from_slice(&idx.to_le_bytes());
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&png_bytes);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let json_str = format!(
+            r#"{{
+                "asset": {{"version": "2.0"}},
+                "buffers": [{{"byteLength": {}}}],
+                "bufferViews": [
+                    {{"buffer": 0, "byteOffset": 0, "byteLength": 48}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": 32}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": 12}},
+                    {{"buffer": 0, "byteOffset": {}, "byteLength": {}}}
+                ],
+                "accessors": [
+                    {{"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"}},
+                    {{"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2"}},
+                    {{"bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR"}}
+                ],
+                "images": [{{"bufferView": 3, "mimeType": "image/png"}}],
+                "textures": [{{"source": 0}}],
+                "materials": [{{
+                    "pbrMetallicRoughness": {{
+                        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                        "baseColorTexture": {{"index": 0}},
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.8
+                    }},
+                    "alphaMode": "MASK",
+                    "alphaCutoff": 0.5
+                }}],
+                "meshes": [{{"primitives": [{{"attributes": {{"POSITION": 0, "TEXCOORD_0": 1}}, "indices": 2, "material": 0}}]}}]
+            }}"#,
+            bin.len(),
+            uv_off,
+            idx_off,
+            img_off,
+            png_bytes.len()
+        );
+        let mut json_bytes = json_str.into_bytes();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&0x46546C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        std::fs::write(&glb_path, &glb).unwrap();
+
+        let spec = FilmSpec {
+            width: 160,
+            height: 90,
+            fps: 30,
+            crt_strength: 0.0,
+            base_dir: Some(tmp.clone()),
+            scenes: vec![SceneSpec {
+                id: "s3d_tex".to_string(),
+                duration: 1.0,
+                layers: vec![LayerSpec {
+                    kind: LayerKind::Scene3D {
+                        camera: CameraSpec {
+                            position: [
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(3.0),
+                            ],
+                            target: [
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                            ],
+                            ..Default::default()
+                        },
+                        meshes: vec![MeshObjectSpec {
+                            gltf_path: Some("quad_tex.glb".to_string()),
+                            ..Default::default()
+                        }],
+                        sdf_nodes: vec![],
+                        lights: vec![LightSpec {
+                            position: Some([0.0, 0.0, 5.0]),
+                            color: [1.0, 1.0, 1.0],
+                            intensity: 2.5,
+                            ..Default::default()
+                        }],
+                        background: Some([0.04, 0.55, 0.08, 1.0]),
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        spec.validate().unwrap();
+
+        let frame = eng.render_frame_rgba_checked(&spec, 0).unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let i = (y * 160 + x) * 4;
+            [frame[i], frame[i + 1], frame[i + 2], frame[i + 3]]
+        };
+        // Left side of quad (x=62, y=45) -> red from baseColorTexture
+        let left_px = px(62, 45);
+        assert!(
+            left_px[0] > 140 && left_px[0] > left_px[1] + 60 && left_px[0] > left_px[2] + 60,
+            "left half of textured GLB quad must sample red, got {:?}",
+            left_px
+        );
+        // Bottom-right of quad (x=96, y=60) -> blue from baseColorTexture
+        let br_px = px(96, 60);
+        assert!(
+            br_px[2] > 140 && br_px[2] > br_px[0] + 60 && br_px[2] > br_px[1] + 40,
+            "bottom-right of textured GLB quad must sample blue, got {:?}",
+            br_px
+        );
+        // Top-right of quad (x=96, y=30) -> alpha=0 discarded by alphaMode=MASK, showing green bg
+        let tr_px = px(96, 30);
+        assert!(
+            tr_px[1] > tr_px[0] + 40 && tr_px[1] > tr_px[2] + 40,
+            "top-right alpha-masked quadrant must discard to green background, got {:?}",
+            tr_px
+        );
+
+        // Verify ACES filmic tonemapping preserves chromatic highlight rolloff for HDR emissive:
+        // Both R=4.0 and G=1.2 exceed 1.0 (hard clamping would flatten R == G == 255), while ACES
+        // preserves distinct R > G > B separation (with Stage D tonemap disabled to avoid double ACES).
+        let mut hdr_params = std::collections::HashMap::new();
+        hdr_params.insert("tonemap".to_string(), 0.0);
+        let hdr_spec = FilmSpec {
+            width: 160,
+            height: 90,
+            fps: 30,
+            crt_strength: 0.0,
+            scenes: vec![SceneSpec {
+                id: "s3d_hdr".to_string(),
+                duration: 1.0,
+                params: hdr_params,
+                layers: vec![LayerSpec {
+                    kind: LayerKind::Scene3D {
+                        camera: CameraSpec {
+                            position: [
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(3.0),
+                            ],
+                            target: [
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                                crate::animation::AnimatableF32::Scalar(0.0),
+                            ],
+                            ..Default::default()
+                        },
+                        meshes: vec![MeshObjectSpec {
+                            primitive: Some(PrimitiveKind::Sphere),
+                            material: PbrMaterialSpec {
+                                base_color: [0.0, 0.0, 0.0, 1.0],
+                                emissive: [4.0, 1.2, 0.1],
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        }],
+                        sdf_nodes: vec![],
+                        lights: vec![LightSpec {
+                            position: Some([0.0, 0.0, 5.0]),
+                            color: [0.0, 0.0, 0.0],
+                            intensity: 0.0,
+                            ..Default::default()
+                        }],
+                        background: Some([0.0, 0.0, 0.0, 1.0]),
+                    },
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let hdr_frame = eng.render_frame_rgba_checked(&hdr_spec, 0).unwrap();
+        let ci = (45 * 160 + 80) * 4;
+        let hdr_px = [hdr_frame[ci], hdr_frame[ci + 1], hdr_frame[ci + 2]];
+        assert!(
+            hdr_px[0] > 240 && hdr_px[0] > hdr_px[1] + 10 && hdr_px[1] > hdr_px[2] + 80,
+            "ACES tonemapping must preserve HDR highlight hue separation (R > G > B), got {:?}",
+            hdr_px
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

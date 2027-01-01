@@ -3,8 +3,8 @@
 use crate::gltf_scene::{self, Mat4, Vertex3D};
 use crate::media::{self, RgbaBuffer};
 use crate::timeline::{
-    CameraSpec, FilmSpec, LightSpec, MeshObjectSpec, PbrMaterialSpec, PrimitiveKind, SdfNodeSpec,
-    SdfOp, SdfShape,
+    AlphaMode, CameraSpec, FilmSpec, LightSpec, MeshObjectSpec, PbrMaterialSpec, PrimitiveKind,
+    SdfNodeSpec, SdfOp, SdfShape,
 };
 use bytemuck::{Pod, Zeroable};
 use std::collections::HashMap;
@@ -65,6 +65,8 @@ struct GpuPrimitiveMesh {
     ib: wgpu::Buffer,
     index_count: u32,
     default_material: PbrMaterialSpec,
+    _base_tex: Option<wgpu::Texture>,
+    tex_bg: Option<wgpu::BindGroup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -86,10 +88,13 @@ fn primitive_key(kind: PrimitiveKind) -> u8 {
 pub(super) struct Scene3dTargets {
     width: u32,
     height: u32,
+    _msaa_color_tex: Option<wgpu::Texture>,
+    msaa_color_view: Option<wgpu::TextureView>,
     _color_tex: wgpu::Texture,
     color_view: wgpu::TextureView,
     _depth_tex: wgpu::Texture,
     depth_view: wgpu::TextureView,
+    depth_buf: wgpu::Buffer,
     pub(super) out_buf: wgpu::Buffer,
     rb_buf: wgpu::Buffer,
     u_buf: wgpu::Buffer,
@@ -102,14 +107,23 @@ pub(super) struct Scene3dTargets {
     sdf_buf: wgpu::Buffer,
     sdf_cap: usize,
     mesh_bg: wgpu::BindGroup,
+    depth_resolve_bg: wgpu::BindGroup,
     sdf_bg: wgpu::BindGroup,
 }
 
 const MAX_SCENE3D_MESH_CACHE: usize = 128;
 
 pub(super) struct Scene3dGpuState {
+    msaa_samples: u32,
     mesh_pipeline: wgpu::RenderPipeline,
+    blend_pipeline: wgpu::RenderPipeline,
     mesh_bgl: wgpu::BindGroupLayout,
+    tex_bgl: wgpu::BindGroupLayout,
+    linear_sampler: wgpu::Sampler,
+    _white_tex: wgpu::Texture,
+    white_tex_bg: wgpu::BindGroup,
+    depth_resolve_pipeline: wgpu::ComputePipeline,
+    depth_resolve_bgl: wgpu::BindGroupLayout,
     sdf_pipeline: wgpu::ComputePipeline,
     sdf_bgl: wgpu::BindGroupLayout,
     mesh_cache: HashMap<Scene3dAssetKey, Vec<GpuPrimitiveMesh>>,
@@ -134,6 +148,7 @@ impl Scene3dGpuState {
     fn ensure_asset(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         key: &Scene3dAssetKey,
         prim_kind: Option<PrimitiveKind>,
     ) -> Result<(), String> {
@@ -158,23 +173,35 @@ impl Scene3dGpuState {
             if m.vertices.is_empty() || m.indices.is_empty() {
                 continue;
             }
-            let vb = device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("scene3d-cached-vb"),
-                    contents: bytemuck::cast_slice(&m.vertices),
-                    usage: wgpu::BufferUsages::VERTEX,
-                });
-            let ib = device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("scene3d-cached-ib"),
-                    contents: bytemuck::cast_slice(&m.indices),
-                    usage: wgpu::BufferUsages::INDEX,
-                });
+            let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scene3d-cached-vb"),
+                contents: bytemuck::cast_slice(&m.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("scene3d-cached-ib"),
+                contents: bytemuck::cast_slice(&m.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            let (base_tex, tex_bg) = if let Some(ref rgba) = m.base_color_texture {
+                if rgba.width > 0 && rgba.height > 0 {
+                    let tex = upload_srgb_texture(device, queue, rgba.width, rgba.height, &rgba.data);
+                    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                    let bg = create_scene3d_tex_bg(device, &self.tex_bgl, &view, &self.linear_sampler);
+                    (Some(tex), Some(bg))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
             gpu_prims.push(GpuPrimitiveMesh {
                 vb,
                 ib,
                 index_count: m.indices.len() as u32,
                 default_material: m.material,
+                _base_tex: base_tex,
+                tex_bg,
             });
         }
         self.mesh_cache.insert(key.clone(), gpu_prims);
@@ -199,6 +226,27 @@ impl Scene3dGpuState {
             .is_none_or(|rt| rt.width != width || rt.height != height);
 
         if recreate_rt {
+            let (msaa_color_tex, msaa_color_view) = if self.msaa_samples > 1 {
+                let t = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("scene3d-mesh-color-msaa"),
+                    size: wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: self.msaa_samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                    view_formats: &[],
+                });
+                let v = t.create_view(&wgpu::TextureViewDescriptor::default());
+                (Some(t), Some(v))
+            } else {
+                (None, None)
+            };
+
             let color_tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("scene3d-mesh-color"),
                 size: wgpu::Extent3d {
@@ -224,7 +272,7 @@ impl Scene3dGpuState {
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
-                sample_count: 1,
+                sample_count: self.msaa_samples,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Depth32Float,
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -232,6 +280,13 @@ impl Scene3dGpuState {
                 view_formats: &[],
             });
             let depth_view = depth_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+            let depth_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("scene3d-depth-resolved"),
+                size: out_bytes,
+                usage: wgpu::BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            });
 
             let out_buf = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("scene3d-out"),
@@ -290,12 +345,19 @@ impl Scene3dGpuState {
                 &lights_buf,
                 &inst_buf,
             );
+            let depth_resolve_bg = create_depth_resolve_bg(
+                device,
+                &self.depth_resolve_bgl,
+                &u_buf,
+                &depth_view,
+                &depth_buf,
+            );
             let sdf_bg = create_scene3d_sdf_bg(
                 device,
                 &self.sdf_bgl,
                 &u_buf,
                 &color_view,
-                &depth_view,
+                &depth_buf,
                 &sdf_buf,
                 &lights_buf,
                 &out_buf,
@@ -304,10 +366,13 @@ impl Scene3dGpuState {
             self.rt_cache = Some(Scene3dTargets {
                 width,
                 height,
+                _msaa_color_tex: msaa_color_tex,
+                msaa_color_view,
                 _color_tex: color_tex,
                 color_view,
                 _depth_tex: depth_tex,
                 depth_view,
+                depth_buf,
                 out_buf,
                 rb_buf,
                 u_buf,
@@ -320,6 +385,7 @@ impl Scene3dGpuState {
                 sdf_buf,
                 sdf_cap,
                 mesh_bg,
+                depth_resolve_bg,
                 sdf_bg,
             });
             return;
@@ -390,7 +456,7 @@ impl Scene3dGpuState {
                 &self.sdf_bgl,
                 &rt.u_buf,
                 &rt.color_view,
-                &rt.depth_view,
+                &rt.depth_buf,
                 &rt.sdf_buf,
                 &rt.lights_buf,
                 &rt.out_buf,
@@ -437,7 +503,8 @@ impl Scene3dGpuState {
         }
 
         // Upload each static glTF/primitive asset to GPU once, then transform per-frame on GPU!
-        let mut draw_items: Vec<(Scene3dAssetKey, usize, u32)> = Vec::new();
+        let mut opaque_items: Vec<(Scene3dAssetKey, usize, u32)> = Vec::new();
+        let mut blend_items: Vec<(Scene3dAssetKey, usize, u32)> = Vec::new();
         let mut gpu_instances: Vec<InstanceGpu> = Vec::new();
         let mut gpu_mats: Vec<PbrMaterialGpu> = Vec::new();
         let def_mat = PbrMaterialSpec::default();
@@ -480,25 +547,44 @@ impl Scene3dGpuState {
                 )
             };
 
-            self.ensure_asset(device, &key, prim_kind)?;
-
-            let has_override = !is_gltf
-                || obj.material.base_color != def_mat.base_color
-                || (obj.material.metallic - def_mat.metallic).abs() > 1e-5
-                || (obj.material.roughness - def_mat.roughness).abs() > 1e-5
-                || obj.material.emissive != def_mat.emissive;
+            self.ensure_asset(device, queue, &key, prim_kind)?;
 
             if let Some(prims) = self.mesh_cache.get(&key) {
                 for (prim_idx, pm) in prims.iter().enumerate() {
-                    let mat = if has_override {
-                        &obj.material
+                    // Per-field override for glTF so overriding only e.g. roughness preserves glTF base_color/alpha_mode.
+                    let mat = if is_gltf {
+                        let mut m = pm.default_material.clone();
+                        if obj.material.base_color != def_mat.base_color {
+                            m.base_color = obj.material.base_color;
+                        }
+                        if (obj.material.metallic - def_mat.metallic).abs() > 1e-5 {
+                            m.metallic = obj.material.metallic;
+                        }
+                        if (obj.material.roughness - def_mat.roughness).abs() > 1e-5 {
+                            m.roughness = obj.material.roughness;
+                        }
+                        if obj.material.emissive != def_mat.emissive {
+                            m.emissive = obj.material.emissive;
+                        }
+                        if obj.material.alpha_mode != def_mat.alpha_mode {
+                            m.alpha_mode = obj.material.alpha_mode;
+                        }
+                        if (obj.material.alpha_cutoff - def_mat.alpha_cutoff).abs() > 1e-5 {
+                            m.alpha_cutoff = obj.material.alpha_cutoff;
+                        }
+                        m
                     } else {
-                        &pm.default_material
+                        obj.material.clone()
+                    };
+                    let alpha_mode_code = match mat.alpha_mode {
+                        AlphaMode::Opaque => 0.0,
+                        AlphaMode::Mask => 1.0,
+                        AlphaMode::Blend => 2.0,
                     };
                     let mat_idx = gpu_mats.len() as u32;
                     gpu_mats.push(PbrMaterialGpu {
                         base_color: mat.base_color,
-                        params: [mat.metallic, mat.roughness, 0.0, 0.0],
+                        params: [mat.metallic, mat.roughness, alpha_mode_code, mat.alpha_cutoff],
                         emissive: [mat.emissive[0], mat.emissive[1], mat.emissive[2], 0.0],
                     });
                     let inst_idx = gpu_instances.len() as u32;
@@ -508,7 +594,11 @@ impl Scene3dGpuState {
                         mat_idx,
                         _pad: [0; 3],
                     });
-                    draw_items.push((key.clone(), prim_idx, inst_idx));
+                    if mat.alpha_mode == AlphaMode::Blend {
+                        blend_items.push((key.clone(), prim_idx, inst_idx));
+                    } else {
+                        opaque_items.push((key.clone(), prim_idx, inst_idx));
+                    }
                 }
             }
         }
@@ -648,11 +738,16 @@ impl Scene3dGpuState {
             .write_buffer(&rt.sdf_buf, 0, bytemuck::cast_slice(sdf_slice));
 
         {
+            let (color_attach_view, resolve_target) = if let Some(ref mv) = rt.msaa_color_view {
+                (mv, Some(&rt.color_view))
+            } else {
+                (&rt.color_view, None)
+            };
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene3d-mesh-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &rt.color_view,
-                    resolve_target: None,
+                    view: color_attach_view,
+                    resolve_target,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Store,
@@ -670,16 +765,38 @@ impl Scene3dGpuState {
                 occlusion_query_set: None,
             });
 
-            if !draw_items.is_empty() {
+            if !opaque_items.is_empty() {
                 rp.set_pipeline(&self.mesh_pipeline);
                 rp.set_bind_group(0, &rt.mesh_bg, &[]);
-                for (key, prim_idx, inst_idx) in &draw_items {
+                for (key, prim_idx, inst_idx) in &opaque_items {
                     let pm = &self.mesh_cache[key][*prim_idx];
+                    rp.set_bind_group(1, pm.tex_bg.as_ref().unwrap_or(&self.white_tex_bg), &[]);
                     rp.set_vertex_buffer(0, pm.vb.slice(..));
                     rp.set_index_buffer(pm.ib.slice(..), wgpu::IndexFormat::Uint32);
                     rp.draw_indexed(0..pm.index_count, 0, *inst_idx..(*inst_idx + 1));
                 }
             }
+            if !blend_items.is_empty() {
+                rp.set_pipeline(&self.blend_pipeline);
+                rp.set_bind_group(0, &rt.mesh_bg, &[]);
+                for (key, prim_idx, inst_idx) in &blend_items {
+                    let pm = &self.mesh_cache[key][*prim_idx];
+                    rp.set_bind_group(1, pm.tex_bg.as_ref().unwrap_or(&self.white_tex_bg), &[]);
+                    rp.set_vertex_buffer(0, pm.vb.slice(..));
+                    rp.set_index_buffer(pm.ib.slice(..), wgpu::IndexFormat::Uint32);
+                    rp.draw_indexed(0..pm.index_count, 0, *inst_idx..(*inst_idx + 1));
+                }
+            }
+        }
+
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("scene3d-depth-resolve-pass"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.depth_resolve_pipeline);
+            cp.set_bind_group(0, &rt.depth_resolve_bg, &[]);
+            cp.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
         }
 
         {
@@ -758,11 +875,127 @@ impl Scene3dGpuState {
     // -----------------------------------------------------------------------
 }
 
-pub(super) fn create_scene3d_pipelines(device: &wgpu::Device) -> Scene3dGpuState {
+fn upload_srgb_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> wgpu::Texture {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("scene3d-base-color-tex"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    tex
+}
+
+fn create_scene3d_tex_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    tex_view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene3d-tex-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(tex_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
+fn create_depth_resolve_bg(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    u_buf: &wgpu::Buffer,
+    depth_view: &wgpu::TextureView,
+    depth_buf: &wgpu::Buffer,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("scene3d-depth-resolve-bg"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: u_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(depth_view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: depth_buf.as_entire_binding(),
+            },
+        ],
+    })
+}
+
+pub(super) fn create_scene3d_pipelines(
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+) -> Scene3dGpuState {
     let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some("oxidereel-scene3d"),
         source: wgpu::ShaderSource::Wgsl(include_str!("../scene3d.wgsl").into()),
     });
+
+    let force_1x = std::env::var("OXIDEREEL_3D_MSAA")
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+    let color_msaa = adapter
+        .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+        .flags
+        .contains(
+            wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4
+                | wgpu::TextureFormatFeatureFlags::MULTISAMPLE_RESOLVE,
+        );
+    let depth_msaa = adapter
+        .get_texture_format_features(wgpu::TextureFormat::Depth32Float)
+        .flags
+        .contains(wgpu::TextureFormatFeatureFlags::MULTISAMPLE_X4);
+    let msaa_samples = if !force_1x && color_msaa && depth_msaa {
+        4
+    } else {
+        1
+    };
 
     let mesh_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("scene3d-mesh-bgl"),
@@ -810,11 +1043,75 @@ pub(super) fn create_scene3d_pipelines(device: &wgpu::Device) -> Scene3dGpuState
         ],
     });
 
+    let tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene3d-tex-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                count: None,
+            },
+        ],
+    });
+
+    let linear_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+        label: Some("scene3d-linear-sampler"),
+        address_mode_u: wgpu::AddressMode::Repeat,
+        address_mode_v: wgpu::AddressMode::Repeat,
+        address_mode_w: wgpu::AddressMode::Repeat,
+        mag_filter: wgpu::FilterMode::Linear,
+        min_filter: wgpu::FilterMode::Linear,
+        mipmap_filter: wgpu::FilterMode::Nearest,
+        ..Default::default()
+    });
+    let white_tex = upload_srgb_texture(device, queue, 1, 1, &[255, 255, 255, 255]);
+    let white_view = white_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let white_tex_bg = create_scene3d_tex_bg(device, &tex_bgl, &white_view, &linear_sampler);
+
     let mesh_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("scene3d-mesh-pl"),
-        bind_group_layouts: &[&mesh_bgl],
+        bind_group_layouts: &[&mesh_bgl, &tex_bgl],
         push_constant_ranges: &[],
     });
+
+    let vertex_buffers = [wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<Vertex3D>() as u64,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 0,
+                shader_location: 0,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x3,
+                offset: 12,
+                shader_location: 1,
+            },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Float32x2,
+                offset: 24,
+                shader_location: 2,
+            },
+        ],
+    }];
+
+    let multisample = wgpu::MultisampleState {
+        count: msaa_samples,
+        mask: !0,
+        alpha_to_coverage_enabled: false,
+    };
 
     let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("scene3d-mesh-pipeline"),
@@ -823,27 +1120,7 @@ pub(super) fn create_scene3d_pipelines(device: &wgpu::Device) -> Scene3dGpuState
             module: &shader,
             entry_point: Some("vs_mesh"),
             compilation_options: Default::default(),
-            buffers: &[wgpu::VertexBufferLayout {
-                array_stride: std::mem::size_of::<Vertex3D>() as u64,
-                step_mode: wgpu::VertexStepMode::Vertex,
-                attributes: &[
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 0,
-                        shader_location: 0,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x3,
-                        offset: 12,
-                        shader_location: 1,
-                    },
-                    wgpu::VertexAttribute {
-                        format: wgpu::VertexFormat::Float32x2,
-                        offset: 24,
-                        shader_location: 2,
-                    },
-                ],
-            }],
+            buffers: &vertex_buffers,
         },
         fragment: Some(wgpu::FragmentState {
             module: &shader,
@@ -871,10 +1148,104 @@ pub(super) fn create_scene3d_pipelines(device: &wgpu::Device) -> Scene3dGpuState
             stencil: wgpu::StencilState::default(),
             bias: wgpu::DepthBiasState::default(),
         }),
-        multisample: wgpu::MultisampleState::default(),
+        multisample,
         multiview: None,
         cache: None,
     });
+
+    let blend_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("scene3d-blend-pipeline"),
+        layout: Some(&mesh_pl),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_mesh"),
+            compilation_options: Default::default(),
+            buffers: &vertex_buffers,
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_mesh"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Rgba16Float,
+                blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState {
+            topology: wgpu::PrimitiveTopology::TriangleList,
+            strip_index_format: None,
+            front_face: wgpu::FrontFace::Ccw,
+            cull_mode: None,
+            unclipped_depth: false,
+            polygon_mode: wgpu::PolygonMode::Fill,
+            conservative: false,
+        },
+        depth_stencil: Some(wgpu::DepthStencilState {
+            format: wgpu::TextureFormat::Depth32Float,
+            depth_write_enabled: false,
+            depth_compare: wgpu::CompareFunction::Less,
+            stencil: wgpu::StencilState::default(),
+            bias: wgpu::DepthBiasState::default(),
+        }),
+        multisample,
+        multiview: None,
+        cache: None,
+    });
+
+    let depth_resolve_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("scene3d-depth-resolve-bgl"),
+        entries: &[
+            wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 1,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Depth,
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: msaa_samples > 1,
+                },
+                count: None,
+            },
+            wgpu::BindGroupLayoutEntry {
+                binding: 2,
+                visibility: wgpu::ShaderStages::COMPUTE,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: false },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            },
+        ],
+    });
+    let depth_resolve_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("scene3d-depth-resolve-pl"),
+        bind_group_layouts: &[&depth_resolve_bgl],
+        push_constant_ranges: &[],
+    });
+    let depth_resolve_pipeline =
+        device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("scene3d-depth-resolve-pipeline"),
+            layout: Some(&depth_resolve_pl),
+            module: &shader,
+            entry_point: Some(if msaa_samples > 1 {
+                "cs_resolve_depth_msaa4"
+            } else {
+                "cs_resolve_depth_1x"
+            }),
+            compilation_options: Default::default(),
+            cache: None,
+        });
 
     let sdf_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("scene3d-sdf-bgl"),
@@ -902,10 +1273,10 @@ pub(super) fn create_scene3d_pipelines(device: &wgpu::Device) -> Scene3dGpuState
             wgpu::BindGroupLayoutEntry {
                 binding: 2,
                 visibility: wgpu::ShaderStages::COMPUTE,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Depth,
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Storage { read_only: true },
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
                 },
                 count: None,
             },
@@ -958,8 +1329,16 @@ pub(super) fn create_scene3d_pipelines(device: &wgpu::Device) -> Scene3dGpuState
     });
 
     Scene3dGpuState {
+        msaa_samples,
         mesh_pipeline,
+        blend_pipeline,
         mesh_bgl,
+        tex_bgl,
+        linear_sampler,
+        _white_tex: white_tex,
+        white_tex_bg,
+        depth_resolve_pipeline,
+        depth_resolve_bgl,
         sdf_pipeline,
         sdf_bgl,
         mesh_cache: HashMap::new(),
@@ -1005,7 +1384,7 @@ fn create_scene3d_sdf_bg(
     layout: &wgpu::BindGroupLayout,
     u_buf: &wgpu::Buffer,
     color_view: &wgpu::TextureView,
-    depth_view: &wgpu::TextureView,
+    depth_buf: &wgpu::Buffer,
     sdf_buf: &wgpu::Buffer,
     lights_buf: &wgpu::Buffer,
     out_buf: &wgpu::Buffer,
@@ -1024,7 +1403,7 @@ fn create_scene3d_sdf_bg(
             },
             wgpu::BindGroupEntry {
                 binding: 2,
-                resource: wgpu::BindingResource::TextureView(depth_view),
+                resource: depth_buf.as_entire_binding(),
             },
             wgpu::BindGroupEntry {
                 binding: 3,
