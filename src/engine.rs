@@ -542,6 +542,13 @@ impl GpuEngine {
         force_fallback: bool,
     ) -> Result<Self, String> {
         let use_fallback = force_fallback || env_force_fallback();
+        // Serialize GPU device & shader pipeline initialization across threads to avoid
+        // Mesa Lavapipe LLVM-JIT SIGSEGV races under parallel `cargo test`.
+        static GPU_INIT_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        let _guard = GPU_INIT_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         pollster::block_on(Self::new_async(width, height, use_fallback))
     }
 

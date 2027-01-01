@@ -1455,7 +1455,7 @@ mod tests {
 
     fn read_http_raw(addr: SocketAddr, req: &str) -> (String, Vec<u8>) {
         let mut stream = TcpStream::connect(addr).unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         stream.write_all(req.as_bytes()).unwrap();
         stream.flush().unwrap();
         let mut raw = Vec::new();
@@ -1535,7 +1535,7 @@ mod tests {
 
         // Case-insensitive WebSocket upgrade test
         let mut ws = TcpStream::connect(addr).unwrap();
-        ws.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ws.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
         let ws_key = "dGhlIHNhbXBsZSBub25jZQ==";
         let upgrade_req = format!(
             "GET /ws HTTP/1.1\r\nHost: localhost\r\nupgrade: WebSocket\r\nconnection: keep-alive, Upgrade\r\nsec-websocket-key: {ws_key}\r\nsec-websocket-version: 13\r\n\r\n"
