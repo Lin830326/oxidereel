@@ -79,6 +79,16 @@ Every metric below was measured on `2026-12-31` by running `scripts/run_benchmar
 
 Apples-to-apples test on the exact same **300-frame (10.0 s) 1080p 30 fps 99-part 3D Exploded-View Cyber Racer** sequence + English engineering HUD + 128 BPM audio (all engines configured with official optimizations; full methodology, VMAF/SSIM/PSNR, 400% sharpness crops, and raw JSON telemetry in [Deep Benchmark Report](docs/DEEP_BENCHMARK_REPORT.md)):
 
+<p align="center"><img src="docs/assets/benchmark_4way_visual.png" width="900" alt="OxideReel v0.2.1 4-Way Ecosystem Benchmark Chart"></p>
+
+### Why OxideReel Wins at a Glance (5 Verified Advantages)
+
+1. **100x–235x Faster AI Agent Visual Loop**: Persistent `oxidereel mcp` renders a live 1080p PNG plate + HUD preview in **`44.42 ms`** (`559 ms` / `55.7 MB` RAM cold CLI) vs. **`4,437 ms`–`10,451 ms`** and **`1.28–1.96 GB` RAM** for `remotion still` (MoviePy & PyAV have no built-in MCP loop). Iterating 20 layouts takes under 1 second instead of ~2 minutes.
+2. **#1 Render Throughput (Single & 4-Shard Parallel)**: Beats every competitor on the exact same 300-frame 1.78 GB plate sequence — **`5.91 s` (`50.75 fps`, 4-shard)** and **`10.39 s` (`28.87 fps`, single)** vs. MoviePy v2 (`11.81 s`), PyAV+Pillow (`12.67 s`), and Remotion v4 (`13.68 s`), plus **`126.8 fps`** pure GPU procedural ceiling.
+3. **2.7x Less RAM & 10.5x Less VRAM than Chromium (Zero Dependency Hell)**: Single native Rust binary (`cargo install oxidereel`) — no Node.js, no 130 MB Headless Chromium, no Python venv conflicts — producing a smaller MP4 (`5.38 MB` vs. `8.38 MB`) at higher SSIM (`0.9455` vs. `0.9327`).
+4. **Only Engine with Built-In Native 3D (`.glb`/SDF) & Broadcast Loudness**: Renders 14 segmented `.glb` assemblies (63K tris) + SDF in **`33.60 s` (`8.93 fps`, `132 MiB` VRAM, `0 MB` disk temp)** — **10.1x faster** than Blender OptiX (`338.93 s`) — and is the only engine natively delivering YouTube/streaming-compliant **`-14.3 LUFS / -1.2 dBTP`** (ITU-R BS.1770-4) audio.
+5. **Zero-Drift Determinism & Hardened Fault Defense**: **`0.0%`** repeat error rate, **`0.0%`** SHA-256 drift across runs, **`10/10` (`100%`)** adversarial CLI/MCP fault defense with `0` panics, `VMAF 97.52 / SSIM 0.9953` 4-shard parity, and proven 16K (`16384x16384`) rendering (`4.01 s`) with 32K preflight protection.
+
 <p align="center"><img src="docs/assets/cyber_racer_contact_sheet.jpg" width="880" alt="OxideReel 99-Part Cyber Racer Exploded-View Contact Sheet"></p>
 
 | Engine | 300f 1080p Wall Time | Effective FPS | AI Single-Frame Loop | Peak RAM | Delta VRAM | Broadcast Loudness | Error / Drift Rate |
