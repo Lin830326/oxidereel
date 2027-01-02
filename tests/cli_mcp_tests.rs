@@ -310,6 +310,164 @@ fn cli_02_p0_bad_frame_idx_set_and_dangling_flags_exit_code_1() {
     }
 }
 
+fn run_with_open_stdin(args: &[&str]) -> std::process::Output {
+    let mut child = Command::new(bin_path())
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn oxidereel");
+    let mut stdin_keep_open = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait().expect("try_wait oxidereel") {
+            Some(_) => {
+                drop(stdin_keep_open.take());
+                return child.wait_with_output().expect("collect oxidereel output");
+            }
+            None if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("oxidereel {:?} did not exit while stdin stayed open", args);
+            }
+        }
+    }
+}
+
+#[test]
+fn cli_03_help_and_version_flags_exit_zero_on_stdout() {
+    for flag in ["--version", "-V"] {
+        let out = run_with_open_stdin(&[flag]);
+        assert_eq!(out.status.code(), Some(0), "{flag} should exit 0");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("oxidereel {}\n", env!("CARGO_PKG_VERSION")),
+            "{flag} stdout mismatch"
+        );
+        assert!(
+            out.stderr.is_empty(),
+            "{flag} should not write to stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    for arg in ["--help", "-h", "help"] {
+        let out = run_with_open_stdin(&[arg]);
+        assert_eq!(out.status.code(), Some(0), "{arg} should exit 0");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("Usage:"),
+            "{arg} stdout missing usage: {stdout}"
+        );
+        assert!(
+            stdout.contains("oxidereel frame"),
+            "{arg} stdout missing commands"
+        );
+        assert!(
+            stdout.contains("oxidereel mcp"),
+            "{arg} stdout missing mcp command"
+        );
+        assert!(out.stderr.is_empty(), "{arg} should not write to stderr");
+    }
+}
+
+#[test]
+fn cli_04_subcommand_help_exits_zero_without_touching_files() {
+    let work_dir = std::env::temp_dir().join(format!(
+        "oxidereel_help_cwd_{}_{}",
+        std::process::id(),
+        TEMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(&work_dir).expect("create help test dir");
+
+    for sub in [
+        "frame",
+        "pick",
+        "contact-sheet",
+        "render",
+        "shard",
+        "merge",
+        "preview",
+        "loudness",
+        "mcp",
+    ] {
+        for help_flag in ["--help", "-h"] {
+            let out = Command::new(bin_path())
+                .args([sub, help_flag])
+                .current_dir(&work_dir)
+                .stdin(Stdio::null())
+                .output()
+                .expect("spawn subcommand help");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{sub} {help_flag} should exit 0: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.contains("Usage:"),
+                "{sub} {help_flag} missing Usage: {stdout}"
+            );
+            assert!(
+                stdout.contains(&format!("oxidereel {sub}")),
+                "{sub} {help_flag} missing subcommand usage: {stdout}"
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "{sub} {help_flag} wrote to stderr: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    let entries: Vec<_> = fs::read_dir(&work_dir)
+        .expect("read help test dir")
+        .collect();
+    fs::remove_dir_all(&work_dir).expect("remove help test dir");
+    assert!(entries.is_empty(), "help flags created files: {entries:?}");
+}
+
+#[test]
+fn cli_05_mcp_and_option_like_inputs_reject_unknown_flags() {
+    for args in [
+        vec!["mcp", "--unknown"],
+        vec!["mcp", "-x"],
+        vec!["mcp", "--\u{672A}\u{77E5}"],
+        vec!["mcp", "extra_arg"],
+    ] {
+        let out = run_with_open_stdin(&args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected exit 1 for {args:?}, got {:?}",
+            out.status.code()
+        );
+        assert!(out.stdout.is_empty(), "expected empty stdout for {args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("[ERROR]") && stderr.contains(args[1]),
+            "expected clear [ERROR] mentioning flag for {args:?}, got: {stderr}"
+        );
+    }
+
+    let out = run_with_open_stdin(&["--unknown"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        out.stdout.is_empty(),
+        "unknown top-level flag must not print to stdout"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[ERROR] Unknown subcommand '--unknown'"),
+        "stderr: {stderr}"
+    );
+}
+
 #[test]
 fn mcp_01_stdio_full_lifecycle_and_error_resilience() {
     let _guard = process_lock();
