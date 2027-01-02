@@ -6,41 +6,52 @@ use oxidereel::{
 };
 use serde_json::json;
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process;
 
-fn print_usage() {
-    eprintln!(
+fn usage_lines() -> &'static [&'static str] {
+    &[
+        "  oxidereel frame <film.json> <frame_idx> -o <out.png> [--set k=v] [--fallback-adapter]",
+        "  oxidereel frame <film.json> --pick 0,45,90 -o <out_dir> [--set k=v] [--fallback-adapter]",
+        "  oxidereel pick <film.json> --frames 0,45,90 -o <out_dir> [--set k=v] [--fallback-adapter]",
+        "  oxidereel contact-sheet <film.json> -o <sheet.png> [--cols 4] [--rows 3] [--frames 0,30,...] [--thumb-width 480] [--set k=v] [--fallback-adapter]",
+        "  oxidereel render <film.json> -o <out.mp4> [--start-frame N] [--end-frame M] [--set k=v] [--fallback-adapter]",
+        "  oxidereel shard <film.json> --start-frame N --end-frame M -o <shard.mp4> [--set k=v] [--fallback-adapter]",
+        "  oxidereel merge <shard1.mp4> <shard2.mp4> ... -o <final.mp4> [--film <film.json>] [--set k=v]",
+        "  oxidereel preview <film.json> [--host 127.0.0.1] [--port 7878] [--fallback-adapter]",
+        "  oxidereel loudness <audio_or_film> [--target-lufs -14.0] [--set k=v]",
+        "  oxidereel mcp",
+    ]
+}
+
+fn write_usage(out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
         "OxideReel v{} - Headless Rust + wgpu GPU Video Engine",
         env!("CARGO_PKG_VERSION")
     );
-    eprintln!("Usage:");
-    eprintln!(
-        "  oxidereel frame <film.json> <frame_idx> -o <out.png> [--set k=v] [--fallback-adapter]"
-    );
-    eprintln!(
-        "  oxidereel frame <film.json> --pick 0,45,90 -o <out_dir> [--set k=v] [--fallback-adapter]"
-    );
-    eprintln!(
-        "  oxidereel pick <film.json> --frames 0,45,90 -o <out_dir> [--set k=v] [--fallback-adapter]"
-    );
-    eprintln!(
-        "  oxidereel contact-sheet <film.json> -o <sheet.png> [--cols 4] [--rows 3] [--frames 0,30,...] [--thumb-width 480] [--set k=v] [--fallback-adapter]"
-    );
-    eprintln!(
-        "  oxidereel render <film.json> -o <out.mp4> [--start-frame N] [--end-frame M] [--set k=v] [--fallback-adapter]"
-    );
-    eprintln!(
-        "  oxidereel shard <film.json> --start-frame N --end-frame M -o <shard.mp4> [--set k=v] [--fallback-adapter]"
-    );
-    eprintln!(
-        "  oxidereel merge <shard1.mp4> <shard2.mp4> ... -o <final.mp4> [--film <film.json>] [--set k=v]"
-    );
-    eprintln!(
-        "  oxidereel preview <film.json> [--host 127.0.0.1] [--port 7878] [--fallback-adapter]"
-    );
-    eprintln!("  oxidereel loudness <audio_or_film> [--target-lufs -14.0] [--set k=v]");
-    eprintln!("  oxidereel mcp");
+    let _ = writeln!(out, "Usage:");
+    for line in usage_lines() {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
+fn print_usage() {
+    write_usage(&mut io::stderr());
+}
+
+fn write_subcommand_usage(out: &mut dyn Write, subcommand: &str) {
+    let prefix = format!("  oxidereel {subcommand}");
+    let _ = writeln!(out, "Usage:");
+    for line in usage_lines() {
+        if line
+            .strip_prefix(prefix.as_str())
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+        {
+            let _ = writeln!(out, "{line}");
+        }
+    }
 }
 
 fn next_flag_value<'a>(args: &'a [String], idx: usize, flag: &str) -> Result<&'a str, String> {
@@ -120,22 +131,60 @@ fn run_cli(args: &[String]) -> Result<(), String> {
     }
 
     match args[1].as_str() {
+        "--version" | "-V" => {
+            println!("oxidereel {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        "--help" | "-h" | "help" => {
+            write_usage(&mut io::stdout());
+            return Ok(());
+        }
+        _ => {}
+    }
+
+    let known = matches!(
+        args[1].as_str(),
+        "mcp"
+            | "frame"
+            | "pick"
+            | "contact-sheet"
+            | "render"
+            | "shard"
+            | "merge"
+            | "preview"
+            | "loudness"
+    );
+    if !known {
+        print_usage();
+        return Err(format!("Unknown subcommand '{}'", args[1]));
+    }
+
+    let sub_args = &args[2..];
+    if sub_args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        write_subcommand_usage(&mut io::stdout(), &args[1]);
+        return Ok(());
+    }
+
+    match args[1].as_str() {
         "mcp" => {
+            if let Some(token) = sub_args.first() {
+                if token.starts_with('-') {
+                    return Err(format!("Unknown flag '{token}' in 'mcp' command"));
+                }
+                return Err(format!("Unexpected argument '{token}' in 'mcp' command"));
+            }
             mcp::run_mcp_stdio();
             Ok(())
         }
-        "frame" => cmd_frame(&args[2..]),
-        "pick" => cmd_pick(&args[2..]),
-        "contact-sheet" => cmd_contact_sheet(&args[2..]),
-        "render" => cmd_render(&args[2..]),
-        "shard" => cmd_shard(&args[2..]),
-        "merge" => cmd_merge(&args[2..]),
-        "preview" => cmd_preview(&args[2..]),
-        "loudness" => cmd_loudness(&args[2..]),
-        other => {
-            print_usage();
-            Err(format!("Unknown subcommand '{other}'"))
-        }
+        "frame" => cmd_frame(sub_args),
+        "pick" => cmd_pick(sub_args),
+        "contact-sheet" => cmd_contact_sheet(sub_args),
+        "render" => cmd_render(sub_args),
+        "shard" => cmd_shard(sub_args),
+        "merge" => cmd_merge(sub_args),
+        "preview" => cmd_preview(sub_args),
+        "loudness" => cmd_loudness(sub_args),
+        _ => unreachable!("known subcommand checked above"),
     }
 }
 
